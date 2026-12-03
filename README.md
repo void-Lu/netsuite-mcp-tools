@@ -2,7 +2,7 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.3.6**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.3.7**。版本变更详见 `CHANGELOG.md`。
 
 > 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration，授权码、PKCE verifier、state、access token 与 refresh token 只在当前 VS Code Extension Host 内存中存在。
 
@@ -10,7 +10,7 @@
 
 - Windows Desktop 上的本地单文件夹工作区
 - 当前稳定版 VS Code Copilot、Claude Code CLI、Codex CLI 与 Cline，以及同一工作区内的 Google Antigravity VS Code 扩展
-- 官方 NetSuite AI Connector SuiteApp：`com.netsuite.mcpstandardtools`
+- 默认使用官方 NetSuite AI Connector SuiteApp：`com.netsuite.mcpstandardtools`；可在已连接看板选择 `/all` 或配置其他 SuiteApp applicationId
 - NetSuite Public Client Integration 与非 Administrator Role
 
 不支持 WSL、Remote SSH、Dev Container、Codespaces、macOS、Linux、局域网访问、任意 MCP URL、私钥迁移或其他 MCP 客户端。
@@ -39,6 +39,8 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 未连接看板在 **打开连接配置** 下方提供 **增加环境连接配置**；已连接看板在 **打开 environment.json** 下方提供相同操作。选择 sandbox 或 production 后会追加草稿配置；已有 production 时会跳过。sandbox 按已有 `sb` 最大编号继续补号。
 
+已连接看板在 **断开连接** 下方提供 **添加 custom tools**、**移除 tools** 和 **初始化 tools 列表**。添加全部 tools 会先检查 `/services/mcp/v1/all`；添加 SuiteApp 时输入一个或多个 applicationId，扩展会先检查目标端点，成功后保存并热更新本机代理。移除操作支持清空 SuiteApps 列表；初始化会恢复 `com.netsuite.mcpstandardtools`。每次更新后，请在 Agent 客户端刷新或重连 MCP 以重新发现工具。
+
 ## 安装 VSIX
 
 1. 从发布物取得 `netsuite-mcp-tools-<version>.vsix`。
@@ -52,7 +54,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 2. 在模板中编辑以下人工配置：
    - 将 `YOUR_NETSUITE_ACCOUNT_ID` 同时替换为 `environments` 的键和其中的 `accountId` 值；两处必须完全一致。
    - 将 `environmentType` 设为 `sandbox` 或 `production`。
-   - 填写 Public Client Integration 的 `clientId`。不要手工编辑 `id`、`status`、端口、`allocatedPorts` 或 `workspaceId`；这些是扩展维护的派生状态。打开配置命令会显示由该工作区持久化端口派生的 Redirect URI。
+   - 填写 Public Client Integration 的 `clientId`。`toolsMode` 默认是 `suiteapps`，顶层 `SuiteApps` 默认是 `["com.netsuite.mcpstandardtools"]`；通常通过状态栏菜单管理这两个字段。不要手工编辑 `id`、`status`、端口、`allocatedPorts` 或 `workspaceId`；这些是扩展维护的派生状态。打开配置命令会显示由该工作区持久化端口派生的 Redirect URI。
 3. 在 NetSuite 创建专用 Integration，并配置：
    - 勾选 **Public Client** 与 **Authorization Code Grant**；
    - 将"打开连接配置"操作显示的 Redirect URI 原样填入 Redirect URI；
@@ -84,6 +86,8 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 若该文件不存在、为空或仅包含空白字符，打开命令会重新初始化完整的草稿模板。对于只缺少扩展维护字段的合法 JSON，扩展会安全补全并提示"已补全"，同时保留已有 accountId、环境和 Client ID。JSON 损坏、字段类型错误或包含未知字段时不会覆盖文件，需先手动修复。
 
 新增环境会追加到 `environments`：sandbox 使用 `sb1` 起始并按最大编号递增，production 已存在时不重复添加。新写入不含 `schemaVersion`；历史 1、2、3 文件仍可读取，并会在下次保存时移除该字段。
+
+`toolsMode` 只接受 `suiteapps` 或 `all`。`all` 使用 `/services/mcp/v1/all`，并保留 `SuiteApps` 供切回时使用；`suiteapps` 按数组顺序聚合 `/services/mcp/v1/suiteapp/<applicationId>`。多个端点的同名工具保留列表中最先出现的定义。添加或切换端点前会执行 `initialize`、`notifications/initialized` 和 `tools/list` 健康检查；任何目标失败都会阻止保存。历史配置缺少这两个字段时兼容为默认值。
 
 ## 断开连接与重新授权
 

@@ -32,6 +32,12 @@ describe("mcp-jsonrpc helpers", () => {
     expect(shouldNormalizeJsonRpcErrorHttpStatus(400, "not json")).toBe(false);
     expect(
       shouldNormalizeJsonRpcErrorHttpStatus(
+        401,
+        JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32001, message: "invalid token" } })
+      )
+    ).toBe(false);
+    expect(
+      shouldNormalizeJsonRpcErrorHttpStatus(
         200,
         JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32601, message: "x" } })
       )

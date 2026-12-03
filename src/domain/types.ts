@@ -1,6 +1,27 @@
 export type EnvironmentType = "sandbox" | "production";
 export type ProfileStatus = "draft" | "registered" | "verified";
 export type AgentTarget = "vscode" | "claude-code" | "codex" | "cline" | "antigravity";
+export type ToolsMode = "suiteapps" | "all";
+
+export interface ToolsConfig {
+  toolsMode: ToolsMode;
+  suiteApps: string[];
+}
+
+export interface McpUpstreamTarget {
+  kind: "all" | "suiteapp";
+  id: string;
+  url: string;
+}
+
+export interface HealthCheckTargetResult {
+  targetId: string;
+  ok: boolean;
+  toolCount?: number;
+  toolNames?: string[];
+  httpStatus?: number | null;
+  errorCode?: string;
+}
 
 export interface ConnectionProfile {
   id: string;
@@ -27,6 +48,8 @@ export interface EnvironmentState {
    * 当前工作区的 OAuth 回调地址仍唯一由 listener.port 派生。
    */
   allocatedPorts: number[];
+  toolsMode: ToolsMode;
+  SuiteApps: string[];
   environments: Record<string, NetSuiteEnvironment>;
 }
 
@@ -43,6 +66,7 @@ export interface NetSuiteEndpoints {
   authorizationUrl: string;
   tokenUrl: string;
   mcpUrl: string;
+  mcpTargets: readonly McpUpstreamTarget[];
 }
 
 export interface TokenValue {
@@ -65,6 +89,7 @@ export interface HealthCheckResult {
   initialized: boolean;
   listedTools: boolean;
   toolCount?: number;
+  targetResults?: HealthCheckTargetResult[];
 }
 
 export interface ManagedMcpServer {

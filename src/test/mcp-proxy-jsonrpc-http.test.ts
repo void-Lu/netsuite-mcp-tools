@@ -15,12 +15,14 @@ afterEach(async () => {
 });
 
 function endpoints(mcpUrl: string) {
+  const target = { kind: "suiteapp" as const, id: "standard", url: mcpUrl };
   return {
     accountId: "9832121-sb1",
     host: "127.0.0.1",
     authorizationUrl: "https://example.invalid/authorize",
     tokenUrl: "https://example.invalid/token",
-    mcpUrl
+    mcpUrl,
+    mcpTargets: [target]
   };
 }
 

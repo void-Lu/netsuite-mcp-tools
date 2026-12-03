@@ -1,5 +1,7 @@
-import { ConnectionProfile, HealthCheckResult, NetSuiteEndpoints, NetSuiteMcpError } from "../domain/types";
+import { ConnectionProfile, HealthCheckResult, HealthCheckTargetResult, McpUpstreamTarget, NetSuiteEndpoints, NetSuiteMcpError } from "../domain/types";
+import { EXTENSION_VERSION } from "../domain/version";
 import { OAuthClient } from "../net/oauth-client";
+import { parseJsonRpcPayload } from "../util/mcp-jsonrpc";
 import { redactIdentifier } from "../util/redaction";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -40,48 +42,101 @@ export class HealthCheckService {
       const result = await this.oauthClient.getAccessTokenWithMetadata(profile, endpoints);
       return { value: result.accessToken, httpStatus: result.httpStatus };
     });
+    const targets = endpoints.mcpTargets;
+    if (targets.length === 0) {
+      return { accountId: endpoints.accountId, profileId: profile.id, initialized: true, listedTools: true, toolCount: 0, targetResults: [] };
+    }
+    const results: HealthCheckTargetResult[] = [];
+    for (const target of targets) {
+      try {
+        const verified = await this.verifyTarget(profile, endpoints, target, token);
+        results.push({ targetId: target.id, ok: true, toolCount: verified.toolNames.length, toolNames: verified.toolNames });
+      } catch (error) {
+        if (targets.length === 1 || error instanceof NetSuiteMcpError && error.httpStatus === 401) throw error;
+        results.push({
+          targetId: target.id,
+          ok: false,
+          httpStatus: error instanceof NetSuiteMcpError ? error.httpStatus ?? null : null,
+          errorCode: error instanceof NetSuiteMcpError ? error.code : "mcp-health-network-error"
+        });
+      }
+    }
+    const succeeded = results.filter((result) => result.ok);
+    if (succeeded.length === 0) {
+      const failed = results[0];
+      throw new NetSuiteMcpError(failed.errorCode ?? "mcp-health-rejected", `${failed.targetId === "all" ? "全部 tools" : `SuiteApp ${failed.targetId}`} 健康检查失败${failed.httpStatus ? `（HTTP ${failed.httpStatus}）` : ""}。`, undefined, failed.httpStatus ?? undefined);
+    }
+    return {
+      accountId: endpoints.accountId,
+      profileId: profile.id,
+      initialized: true,
+      listedTools: true,
+      toolCount: succeeded.reduce((total, result) => total + (result.toolCount ?? 0), 0),
+      targetResults: results
+    };
+  }
+
+  public async verifyTargets(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, targets: readonly McpUpstreamTarget[]): Promise<HealthCheckTargetResult[]> {
+    const token = await this.runPhase(profile, HEALTH_CHECK_PHASES.token, async () => {
+      const result = await this.oauthClient.getAccessTokenWithMetadata(profile, endpoints);
+      return { value: result.accessToken, httpStatus: result.httpStatus };
+    });
+    const results: HealthCheckTargetResult[] = [];
+    for (const target of targets) {
+      try {
+        const result = await this.verifyTarget(profile, endpoints, target, token);
+        results.push({ targetId: target.id, ok: true, toolCount: result.toolNames.length, toolNames: result.toolNames });
+      } catch (error) {
+        const status = error instanceof NetSuiteMcpError ? error.httpStatus : undefined;
+        throw new NetSuiteMcpError(
+          error instanceof NetSuiteMcpError ? error.code : "mcp-health-network-error",
+          `${target.kind === "all" ? "全部 tools" : `SuiteApp ${target.id}`} 健康检查失败${status ? `（HTTP ${status}）` : ""}。请检查 applicationId、SuiteApp、Role 与 OAuth scope。`,
+          undefined,
+          status
+        );
+      }
+    }
+    return results;
+  }
+
+  private async verifyTarget(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, target: McpUpstreamTarget, token: string): Promise<{ toolNames: string[] }> {
     const initialization = await this.runPhase(profile, HEALTH_CHECK_PHASES.initialize, async () => {
-      const response = await this.call(endpoints.mcpUrl, token, {
+      const response = await this.call(profile.id, target.url, token, {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
         params: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: {},
-          clientInfo: { name: "netsuite-mcp-tools", version: "0.3.6" }
+          clientInfo: { name: "netsuite-mcp-tools", version: EXTENSION_VERSION }
         }
       });
       return { value: response, httpStatus: response.status };
-    });
+    }, target.id);
     const sessionId = initialization.headers.get("mcp-session-id");
     await this.runPhase(profile, HEALTH_CHECK_PHASES.initialized, async () => {
-      const response = await this.call(endpoints.mcpUrl, token, {
+      const response = await this.call(profile.id, target.url, token, {
         jsonrpc: "2.0",
         method: "notifications/initialized",
         params: {}
       }, sessionId);
       return { value: undefined, httpStatus: response.status };
-    });
+    }, target.id);
     const tools = await this.runPhase(profile, HEALTH_CHECK_PHASES.toolsList, async () => {
-      const response = await this.call(endpoints.mcpUrl, token, {
+      const response = await this.call(profile.id, target.url, token, {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/list",
         params: {}
       }, sessionId);
-      return { value: response, httpStatus: response.status };
-    });
-    const toolCount = readToolCount(await tools.text());
-    return {
-      accountId: endpoints.accountId,
-      profileId: profile.id,
-      initialized: true,
-      listedTools: true,
-      toolCount
-    };
+      const payload = readTools(await response.text());
+      if (payload.error) throw new NetSuiteMcpError("mcp-health-rejected", `${target.kind === "all" ? "全部 tools" : `SuiteApp ${target.id}`} 返回了 JSON-RPC 错误。`, undefined, response.status);
+      return { value: payload.toolNames, httpStatus: response.status };
+    }, target.id);
+    return { toolNames: tools };
   }
 
-  private async call(url: string, token: string, body: Record<string, unknown>, sessionId?: string | null): Promise<Response> {
+  private async call(profileId: string, url: string, token: string, body: Record<string, unknown>, sessionId?: string | null): Promise<Response> {
     let response: Response;
     try {
       response = await this.fetchImplementation(url, {
@@ -98,6 +153,7 @@ export class HealthCheckService {
       throw new NetSuiteMcpError("mcp-health-network-error", "无法连接 NetSuite MCP 端点。", error);
     }
     if (!response.ok) {
+      if (response.status === 401) await this.oauthClient.invalidateAccessToken(profileId, token);
       throw new NetSuiteMcpError(
         "mcp-health-rejected",
         `NetSuite MCP 健康检查失败（HTTP ${response.status}）。请检查 SuiteApp、Role 与 OAuth scope。`,
@@ -111,12 +167,14 @@ export class HealthCheckService {
   private async runPhase<T>(
     profile: ConnectionProfile,
     definition: HealthCheckPhaseDefinition,
-    action: () => Promise<HealthCheckPhaseResult<T>>
+    action: () => Promise<HealthCheckPhaseResult<T>>,
+    targetId?: string
   ): Promise<T> {
     const fields = {
       profileId: redactIdentifier(profile.id),
       phase: definition.phase,
-      mcpMethod: definition.mcpMethod
+      mcpMethod: definition.mcpMethod,
+      ...(targetId ? { target: targetId } : {})
     };
     await this.log("info", "health_check_phase_started", { ...fields, httpStatus: null });
     const startedAt = Date.now();
@@ -147,11 +205,13 @@ export class HealthCheckService {
   }
 }
 
-function readToolCount(body: string): number | undefined {
-  try {
-    const parsed = JSON.parse(body) as { result?: { tools?: unknown[] } };
-    return Array.isArray(parsed.result?.tools) ? parsed.result.tools.length : undefined;
-  } catch {
-    return undefined;
-  }
+function readTools(body: string): { toolNames: string[]; error: boolean } {
+  const parsed = parseJsonRpcPayload(body);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { toolNames: [], error: true };
+  const result = (parsed as { result?: { tools?: unknown[] } }).result;
+  if (!Array.isArray(result?.tools)) return { toolNames: [], error: true };
+  return {
+    toolNames: result.tools.flatMap((tool) => tool !== null && typeof tool === "object" && "name" in tool && typeof tool.name === "string" ? [tool.name] : []),
+    error: Object.prototype.hasOwnProperty.call(parsed, "error")
+  };
 }

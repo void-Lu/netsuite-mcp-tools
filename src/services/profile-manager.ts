@@ -1,7 +1,7 @@
-import { ConnectionProfile, EnvironmentType, NetSuiteEnvironment, NetSuiteMcpError } from "../domain/types";
+import { ConnectionProfile, EnvironmentType, HealthCheckResult, NetSuiteEnvironment, NetSuiteMcpError, ToolsConfig } from "../domain/types";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
-import { buildNetSuiteEndpoints, normalizeAccountId } from "../net/endpoints";
+import { buildNetSuiteEndpoints, DEFAULT_SUITEAPP_ID, normalizeAccountId, parseSuiteAppInput } from "../net/endpoints";
 import { AuthorizationBrowserOpener, OAuthClient } from "../net/oauth-client";
 import { HealthCheckService } from "./health-check";
 import { listenerPortOccupied, PortManager } from "./port-manager";
@@ -12,6 +12,10 @@ const MAX_PROXY_START_ATTEMPTS = 3;
 export interface ProfileSummary {
   environment: NetSuiteEnvironment;
   profile: ConnectionProfile;
+}
+
+export interface ProfileVerificationResult extends ProfileSummary {
+  health: HealthCheckResult;
 }
 
 /** Coordinates persisted non-secret profile metadata with the in-memory OAuth session. */
@@ -57,7 +61,7 @@ export class ProfileManager {
    * Starts a Public Client Authorization Code + PKCE exchange and only marks a
    * profile verified after the zero-data MCP health check succeeds.
    */
-  public async authorizeAndVerify(profileId: string, openBrowser: AuthorizationBrowserOpener): Promise<ProfileSummary> {
+  public async authorizeAndVerify(profileId: string, openBrowser: AuthorizationBrowserOpener): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
     if (!found.profile.clientId?.trim()) {
       throw new NetSuiteMcpError("profile-not-registered", "请先在 environment.json 填写 NetSuite Public Client ID。");
@@ -67,13 +71,14 @@ export class ProfileManager {
     if (!redirectUri) {
       throw new NetSuiteMcpError("oauth-callback-unavailable", "本机 OAuth 回调端口未启动。请重试。");
     }
-    const endpoints = buildNetSuiteEndpoints(found.environment.accountId);
+    const toolsConfig = await this.store.getToolsConfig();
+    const endpoints = buildNetSuiteEndpoints(found.environment.accountId, toolsConfig);
     await this.oauthClient.authorize(found.profile, endpoints, redirectUri, openBrowser);
-    await this.healthCheck.verify(found.profile, endpoints);
+    const health = await this.healthCheck.verify(found.profile, endpoints);
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
-    return { environment: found.environment, profile: verified };
+    return { environment: found.environment, profile: verified, health };
   }
 
   /**
@@ -81,13 +86,13 @@ export class ProfileManager {
    * intentionally never opens a browser, so callers can distinguish missing
    * authorization from MCP/permission failures.
    */
-  public async verify(profileId: string): Promise<ProfileSummary> {
+  public async verify(profileId: string): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
-    await this.healthCheck.verify(found.profile, buildNetSuiteEndpoints(found.environment.accountId));
+    const health = await this.healthCheck.verify(found.profile, buildNetSuiteEndpoints(found.environment.accountId, await this.store.getToolsConfig()));
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
-    return { environment: found.environment, profile: verified };
+    return { environment: found.environment, profile: verified, health };
   }
 
   public async disconnect(): Promise<void> {
@@ -113,10 +118,79 @@ export class ProfileManager {
     if (!found || found.profile.status !== "verified" || !this.oauthClient.hasActiveSession(profileId)) {
       return undefined;
     }
+    const toolsConfig = await this.store.getToolsConfig();
     return {
       profile: found.profile,
-      endpoints: buildNetSuiteEndpoints(found.environment.accountId)
+      endpoints: buildNetSuiteEndpoints(found.environment.accountId, toolsConfig),
+      toolsSignature: `${toolsConfig.toolsMode}:${toolsConfig.suiteApps.join(",")}`
     };
+  }
+
+  public async getToolsConfig(): Promise<ToolsConfig> {
+    return this.store.getToolsConfig();
+  }
+
+  public async switchToAllTools(profileId: string): Promise<{ config: ToolsConfig; toolCount: number }> {
+    const found = await this.requireActiveProfile(profileId);
+    const current = await this.store.getToolsConfig();
+    const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { ...current, toolsMode: "all" });
+    const [checked] = await this.healthCheck.verifyTargets(found.profile, endpoints, [...endpoints.mcpTargets]);
+    const config = await this.store.setToolsModeAll();
+    this.proxy.invalidateToolsConfig(profileId);
+    return { config, toolCount: checked?.toolCount ?? 0 };
+  }
+
+  public async addSuiteApps(profileId: string, rawInput: string): Promise<{ config: ToolsConfig; added: string[]; toolCount: number; duplicateToolNames: string[] }> {
+    const found = await this.requireActiveProfile(profileId);
+    const parsed = parseSuiteAppInput(rawInput);
+    const current = await this.store.getToolsConfig();
+    const combined = [...new Set([...current.suiteApps, ...parsed])];
+    const newIds = parsed.filter((id) => !current.suiteApps.includes(id));
+    if (current.toolsMode === "suiteapps" && newIds.length === 0) {
+      return { config: current, added: [], toolCount: 0, duplicateToolNames: [] };
+    }
+    const verificationIds = current.toolsMode === "all" ? combined : newIds;
+    const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { toolsMode: "suiteapps", suiteApps: verificationIds });
+    const checked = await this.healthCheck.verifyTargets(found.profile, endpoints, [...endpoints.mcpTargets]);
+    const { config, added } = await this.store.addSuiteApps(parsed);
+    this.proxy.invalidateToolsConfig(profileId);
+    let observed = checked;
+    if (current.toolsMode === "suiteapps") {
+      try {
+        const combinedHealth = await this.healthCheck.verify(
+          found.profile,
+          buildNetSuiteEndpoints(found.environment.accountId, { toolsMode: "suiteapps", suiteApps: combined })
+        );
+        observed = combinedHealth.targetResults?.filter((target) => target.ok) ?? checked;
+      } catch {
+        // Duplicate-name diagnostics are best effort and cannot block a successfully probed addition.
+      }
+    }
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const target of observed) {
+      for (const name of target.toolNames ?? []) {
+        if (seen.has(name)) duplicates.add(name);
+        else seen.add(name);
+      }
+    }
+    return { config, added, toolCount: checked.reduce((count, target) => count + (target.toolCount ?? 0), 0), duplicateToolNames: [...duplicates] };
+  }
+
+  public async removeSuiteApps(profileId: string, ids: readonly string[]): Promise<{ config: ToolsConfig; removed: string[] }> {
+    await this.requireActiveProfile(profileId);
+    const result = await this.store.removeSuiteApps(ids);
+    this.proxy.invalidateToolsConfig(profileId);
+    return result;
+  }
+
+  public async resetToolsConfig(profileId: string): Promise<{ config: ToolsConfig; toolCount: number }> {
+    const found = await this.requireActiveProfile(profileId);
+    const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { toolsMode: "suiteapps", suiteApps: [DEFAULT_SUITEAPP_ID] });
+    const [checked] = await this.healthCheck.verifyTargets(found.profile, endpoints, [...endpoints.mcpTargets]);
+    const config = await this.store.resetToolsConfig();
+    this.proxy.invalidateToolsConfig(profileId);
+    return { config, toolCount: checked?.toolCount ?? 0 };
   }
 
   /** profile 是否在当前会话中持有内存 token。用于状态栏区分"磁盘 verified"与"运行时可用"。 */
@@ -196,6 +270,14 @@ export class ProfileManager {
     const found = await this.store.findProfile(profileId);
     if (!found) {
       throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
+    }
+    return found;
+  }
+
+  private async requireActiveProfile(profileId: string): Promise<ProfileSummary> {
+    const found = await this.requireProfile(profileId);
+    if (found.profile.status !== "verified" || !this.oauthClient.hasActiveSession(profileId)) {
+      throw new NetSuiteMcpError("authorization-required", "请先启动并验证该 NetSuite 连接。");
     }
     return found;
   }

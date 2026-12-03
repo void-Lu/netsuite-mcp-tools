@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ConnectionProfile, NetSuiteMcpError } from "../domain/types";
+import { EXTENSION_VERSION } from "../domain/version";
 import { OAuthClient } from "../net/oauth-client";
 import { HealthCheckLogger, HealthCheckService } from "../services/health-check";
 import { redactIdentifier } from "../util/redaction";
@@ -16,7 +17,8 @@ const endpoints = {
   host: "9832121-sb1.suitetalk.api.netsuite.com",
   authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
   tokenUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token",
-  mcpUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp"
+  mcpUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp",
+  mcpTargets: [{ kind: "suiteapp" as const, id: "standard", url: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp" }]
 };
 
 interface LogRecord {
@@ -46,6 +48,129 @@ function createOAuthClient(): OAuthClient {
 }
 
 describe("HealthCheckService phase logging", () => {
+  it("returns an empty result after one token check when no targets are enabled", async () => {
+    const fetchImplementation = vi.fn<typeof fetch>();
+    const service = new HealthCheckService(createOAuthClient(), fetchImplementation);
+    await expect(service.verify(profile, { ...endpoints, mcpTargets: [] })).resolves.toEqual({
+      accountId: endpoints.accountId,
+      profileId: profile.id,
+      initialized: true,
+      listedTools: true,
+      toolCount: 0,
+      targetResults: []
+    });
+    expect(fetchImplementation).not.toHaveBeenCalled();
+  });
+
+  it("reports partial multi-target failures while preserving successful results", async () => {
+    const multiEndpoints = {
+      ...endpoints,
+      mcpTargets: [
+        { kind: "suiteapp" as const, id: "com.first.tools", url: "https://first.test/mcp" },
+        { kind: "suiteapp" as const, id: "com.second.tools", url: "https://second.test/mcp" }
+      ]
+    };
+    const fetchImplementation = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).includes("second.test")) return new Response("rejected", { status: 403 });
+      return new Response(JSON.stringify({ result: { tools: [{ name: "one" }] } }), { status: 200, headers: { "mcp-session-id": "safe" } });
+    });
+    const service = new HealthCheckService(createOAuthClient(), fetchImplementation);
+    const result = await service.verify(profile, multiEndpoints);
+    expect(result.toolCount).toBe(1);
+    expect(result.targetResults).toEqual([
+      expect.objectContaining({ targetId: "com.first.tools", ok: true, toolCount: 1 }),
+      expect.objectContaining({ targetId: "com.second.tools", ok: false, httpStatus: 403 })
+    ]);
+  });
+
+  it("fails verify when every target fails", async () => {
+    const multiEndpoints = { ...endpoints, mcpTargets: [
+      { kind: "suiteapp" as const, id: "com.first.tools", url: "https://first.test/mcp" },
+      { kind: "suiteapp" as const, id: "com.second.tools", url: "https://second.test/mcp" }
+    ] };
+    const service = new HealthCheckService(createOAuthClient(), vi.fn<typeof fetch>(async () => new Response("rejected", { status: 500 })));
+    await expect(service.verify(profile, multiEndpoints)).rejects.toMatchObject({ code: "mcp-health-rejected", httpStatus: 500 });
+  });
+
+  it("rejects a JSON-RPC error returned with HTTP 200 and parses standard SSE", async () => {
+    const records: LogRecord[] = [];
+    const rpcErrorService = new HealthCheckService(createOAuthClient(), vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (body.method === "tools/list") return new Response(JSON.stringify({ error: { code: -32000, message: "failed" } }), { status: 200 });
+      return new Response("{}", { status: 200, headers: { "mcp-session-id": "safe" } });
+    }), createLogger(records));
+    await expect(rpcErrorService.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).rejects.toMatchObject({ httpStatus: 200 });
+    expect(records).toContainEqual(expect.objectContaining({
+      level: "error",
+      event: "health_check_phase_failed",
+      fields: expect.objectContaining({ phase: "tools/list", httpStatus: 200 })
+    }));
+    expect(records).not.toContainEqual(expect.objectContaining({
+      event: "health_check_phase_succeeded",
+      fields: expect.objectContaining({ phase: "tools/list" })
+    }));
+
+    const sseService = new HealthCheckService(createOAuthClient(), vi.fn<typeof fetch>(async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (body.method === "tools/list") return new Response(`event: message\ndata: ${JSON.stringify({ result: { tools: [{ name: "sse" }] } })}\n\n`, { status: 200 });
+      return new Response("{}", { status: 200, headers: { "mcp-session-id": "safe" } });
+    }));
+    await expect(sseService.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).resolves.toEqual([
+      expect.objectContaining({ targetId: "standard", toolNames: ["sse"] })
+    ]);
+  });
+
+  it("checks every requested target and reports tool names without exposing response bodies", async () => {
+    const fetchImplementation = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("{}", { status: 200, headers: { "mcp-session-id": "session-a" } }))
+      .mockResolvedValueOnce(new Response("{}", { status: 202 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ result: { tools: [{ name: "alpha" }] } }), { status: 200 }))
+      .mockResolvedValueOnce(new Response("{}", { status: 200, headers: { "mcp-session-id": "session-b" } }))
+      .mockResolvedValueOnce(new Response("{}", { status: 202 }))
+      .mockResolvedValueOnce(new Response(`data: ${JSON.stringify({ result: { tools: [{ name: "beta" }] } })}\n\n`, { status: 200 }));
+    const service = new HealthCheckService(createOAuthClient(), fetchImplementation);
+    const targets = [
+      { kind: "suiteapp" as const, id: "com.a.tools", url: "https://example.test/a" },
+      { kind: "suiteapp" as const, id: "com.b.tools", url: "https://example.test/b" }
+    ];
+
+    await expect(service.verifyTargets(profile, endpoints, targets)).resolves.toEqual([
+      { targetId: "com.a.tools", ok: true, toolCount: 1, toolNames: ["alpha"] },
+      { targetId: "com.b.tools", ok: true, toolCount: 1, toolNames: ["beta"] }
+    ]);
+    expect(fetchImplementation).toHaveBeenCalledTimes(6);
+  });
+
+  it("expires the current token after a target returns 401 without retrying", async () => {
+    const invalidateAccessToken = vi.fn(async () => undefined);
+    const oauthClient = {
+      getAccessTokenWithMetadata: vi.fn(async () => ({ accessToken: "expired-token", httpStatus: 200 })),
+      invalidateAccessToken
+    } as unknown as OAuthClient;
+    const fetchImplementation = vi.fn<typeof fetch>(async () => new Response("unauthorized", { status: 401 }));
+    const service = new HealthCheckService(oauthClient, fetchImplementation);
+
+    await expect(service.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).rejects.toThrow("HTTP 401");
+    expect(fetchImplementation).toHaveBeenCalledOnce();
+    expect(invalidateAccessToken).toHaveBeenCalledWith(profile.id, "expired-token");
+  });
+
+  it("names the failed target and status in strict probing without logging the response body", async () => {
+    const records: LogRecord[] = [];
+    const target = { kind: "suiteapp" as const, id: "com.missing.tools", url: "https://missing.test/mcp" };
+    const service = new HealthCheckService(
+      createOAuthClient(),
+      vi.fn<typeof fetch>(async () => new Response("private response body", { status: 404 })),
+      createLogger(records)
+    );
+    await expect(service.verifyTargets(profile, endpoints, [target])).rejects.toMatchObject({
+      message: expect.stringContaining("com.missing.tools"),
+      httpStatus: 404
+    });
+    expect(JSON.stringify(records)).not.toContain("private response body");
+    expect(JSON.stringify(records)).not.toContain("access-token-must-not-appear-in-logs");
+  });
+
   it("records safe start and success events for all four zero-data phases", async () => {
     const records: LogRecord[] = [];
     const fetchImplementation = vi.fn<typeof fetch>()
@@ -58,7 +183,7 @@ describe("HealthCheckService phase logging", () => {
 
     expect(JSON.parse(fetchImplementation.mock.calls[0][1]?.body as string)).toMatchObject({
       method: "initialize",
-      params: { protocolVersion: "2025-06-18" }
+      params: { protocolVersion: "2025-06-18", clientInfo: { name: "netsuite-mcp-tools", version: EXTENSION_VERSION } }
     });
 
     expect(records.map(({ level, event, fields }) => [level, event, fields.phase, fields.mcpMethod, fields.httpStatus])).toEqual([

@@ -68,7 +68,8 @@ describe("McpProxy tools/list sanitize encoding", () => {
           host: "127.0.0.1",
           authorizationUrl: "https://example.invalid/authorize",
           tokenUrl: "https://example.invalid/token",
-          mcpUrl: `http://127.0.0.1:${upstreamPort}/mcp`
+          mcpUrl: `http://127.0.0.1:${upstreamPort}/mcp`,
+          mcpTargets: [{ kind: "suiteapp", id: "standard", url: `http://127.0.0.1:${upstreamPort}/mcp` }]
         }
       }),
       new RedactedLogger(join(root, "logs"))

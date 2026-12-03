@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
 import { AgentTarget, EnvironmentType, NetSuiteMcpError } from "../domain/types";
+import { parseSuiteAppInput } from "../net/endpoints";
 import { ProfileManager, ProfileSummary } from "../services/profile-manager";
 
 export type BarState =
@@ -23,6 +24,10 @@ interface AgentPickItem extends vscode.QuickPickItem {
 
 interface EnvironmentTypePickItem extends vscode.QuickPickItem {
   environmentType: EnvironmentType;
+}
+
+interface CustomToolsModePickItem extends vscode.QuickPickItem {
+  value: "all" | "suiteapps";
 }
 
 export function registerCommands(
@@ -103,9 +108,23 @@ async function showActionMenu(
       break;
     }
     case "connected": {
+      const toolsConfig = await manager.getToolsConfig();
       items.push({ label: "重新授权", action: () => startConnection(manager, refreshStatus) });
       items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, store, configWriter) });
       items.push({ label: "断开连接", action: () => disconnect(manager, refreshStatus) });
+      items.push({
+        label: "添加 custom tools",
+        description: toolsConfig.toolsMode === "all" ? "当前：全部 tools" : `当前：${toolsConfig.suiteApps.length} 个 SuiteApp`,
+        action: () => addCustomTools(manager, refreshStatus)
+      });
+      if (toolsConfig.toolsMode !== "all") {
+        items.push({
+          label: "移除 tools",
+          description: toolsConfig.suiteApps.length === 0 ? "（当前列表为空）" : undefined,
+          action: () => removeCustomTools(manager, refreshStatus)
+        });
+      }
+      items.push({ label: "初始化 tools 列表", action: () => resetCustomTools(manager, refreshStatus) });
       items.push({ label: "打开 environment.json", action: () => openEnvironmentFile(store) });
       items.push({ label: "增加环境连接配置", action: () => addEnvironmentConfig(manager, store) });
       items.push({ label: "清理 MCP 配置", action: () => cleanMcpConfig(configWriter) });
@@ -119,6 +138,78 @@ async function showActionMenu(
   if (selected) {
     await selected.action();
   }
+}
+
+async function addCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
+  const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  if (!selected) return;
+  const choices: CustomToolsModePickItem[] = [
+    { label: "全部 tools", description: "/services/mcp/v1/all", value: "all" },
+    { label: "特定 SuiteApps tools", description: "按 applicationId 添加端点", value: "suiteapps" }
+  ];
+  const choice = await vscode.window.showQuickPick(choices, { title: "添加 custom tools" });
+  if (!choice) return;
+  if (choice.value === "all") {
+    const outcome = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: "正在检查 NetSuite 全量 tools 端点…" },
+      () => manager.switchToAllTools(selected.profile.id)
+    );
+    await refreshStatus();
+    await vscode.window.showInformationMessage(`已切换为全部 tools（/services/mcp/v1/all，共 ${outcome.toolCount} 项），本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+    return;
+  }
+  const raw = await vscode.window.showInputBox({
+    title: "添加特定 SuiteApps tools",
+    prompt: "输入格式为 applicationId（com.xxx.yyy），多个 applicationId 以英文或中文逗号间隔",
+    placeHolder: "例如：com.netsuite.mcpstandardtools, com.company.customtools",
+    validateInput: (value) => {
+      try { parseSuiteAppInput(value); return undefined; }
+      catch (error) { return error instanceof Error ? error.message : "applicationId 无效。"; }
+    }
+  });
+  if (raw === undefined) return;
+  const outcome = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "正在检查 SuiteApp tools 端点…" },
+    () => manager.addSuiteApps(selected.profile.id, raw)
+  );
+  await refreshStatus();
+  const duplicate = outcome.duplicateToolNames.length ? `；重名工具按列表顺序保留首个定义：${outcome.duplicateToolNames.join("、")}` : "";
+  await vscode.window.showInformationMessage(`已添加 ${outcome.added.length ? outcome.added.join("、") : "所选 SuiteApp（已存在）"}，检查到 ${outcome.toolCount} 项工具${duplicate}。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+}
+
+async function removeCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
+  const selected = await pickProfile(manager, "选择要移除 tools 的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  if (!selected) return;
+  const config = await manager.getToolsConfig();
+  if (config.toolsMode === "all") return;
+  if (config.suiteApps.length === 0) {
+    await vscode.window.showInformationMessage("当前没有可移除的 SuiteApp tools。");
+    return;
+  }
+  const items: vscode.QuickPickItem[] = config.suiteApps.map((id) => ({ label: id, description: id === "com.netsuite.mcpstandardtools" ? "标准 MCP Tools" : undefined }));
+  const picked = await vscode.window.showQuickPick(items, { title: "选择要移除的 tools", canPickMany: true });
+  if (!picked?.length) return;
+  const outcome = await manager.removeSuiteApps(selected.profile.id, picked.map((item) => item.label));
+  await refreshStatus();
+  const empty = outcome.config.suiteApps.length === 0 ? "当前 tools 列表已为空，可随时重新添加或初始化。" : "";
+  await vscode.window.showInformationMessage(`已移除 ${outcome.removed.join("、")}。${empty}本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+}
+
+async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
+  const selected = await pickProfile(manager, "选择要初始化 tools 列表的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  if (!selected) return;
+  const confirmation = await vscode.window.showWarningMessage(
+    "是否初始化为标准 MCP Tools 列表（com.netsuite.mcpstandardtools）？若当前为全部 tools 模式也将切回标准列表。",
+    { modal: true },
+    "确认初始化"
+  );
+  if (confirmation !== "确认初始化") return;
+  await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "正在检查标准 MCP Tools 端点…" },
+    () => manager.resetToolsConfig(selected.profile.id)
+  );
+  await refreshStatus();
+  await vscode.window.showInformationMessage("已初始化为标准 MCP Tools 列表。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。");
 }
 
 // ---------------------------------------------------------------------------
@@ -182,7 +273,12 @@ async function startConnection(manager: ProfileManager, refreshStatus: () => Pro
     () => manager.authorizeAndVerify(selected.profile.id, async (authorizationUrl) => vscode.env.openExternal(vscode.Uri.parse(authorizationUrl)))
   );
   await refreshStatus();
-  await vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
+  const failed = result.health.targetResults?.filter((target) => !target.ok) ?? [];
+  if (failed.length > 0) {
+    await vscode.window.showWarningMessage(`MCP 连接已建立，但以下 SuiteApp 暂不可用：${failed.map((target) => target.targetId).join("、")}。`);
+  } else {
+    await vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
+  }
 }
 
 async function generateClientConfig(

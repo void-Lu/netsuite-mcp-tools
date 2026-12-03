@@ -15,6 +15,26 @@ export interface JsonRpcRequestInfo {
   hasId: boolean;
 }
 
+/** Parse a JSON-RPC payload from plain JSON or an SSE body with optional event fields. */
+export function parseJsonRpcPayload(bodyUtf8: string): unknown {
+  const text = bodyUtf8.trim();
+  const dataLines = text.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean);
+  const candidates = dataLines.length > 0 ? dataLines : [text];
+  for (const candidate of candidates.reverse()) {
+    try {
+      return JSON.parse(candidate) as unknown;
+    } catch {
+      // Try the previous SSE frame.
+    }
+  }
+  return undefined;
+}
+
+export function parseJsonRpcMessage(bodyUtf8: string): Record<string, unknown> | undefined {
+  const parsed = parseJsonRpcPayload(bodyUtf8);
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+}
+
 export function parseJsonRpcRequest(body: Buffer): JsonRpcRequestInfo | undefined {
   try {
     const parsed = JSON.parse(body.toString("utf8")) as unknown;
@@ -59,23 +79,10 @@ export function buildEmptyListResultBody(method: string, id: string | number | n
  * 200 so Streamable HTTP clients do not treat it as a transport failure.
  */
 export function shouldNormalizeJsonRpcErrorHttpStatus(statusCode: number, bodyUtf8: string): boolean {
-  if (statusCode < 400) {
+  if (statusCode < 400 || statusCode === 401) {
     return false;
   }
-  const trimmed = bodyUtf8.trimStart();
-  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(bodyUtf8) as unknown;
-    const messages = Array.isArray(parsed) ? parsed : [parsed];
-    return messages.some((item) => {
-      if (item === null || typeof item !== "object" || Array.isArray(item)) {
-        return false;
-      }
-      return Object.prototype.hasOwnProperty.call(item, "error");
-    });
-  } catch {
-    return false;
-  }
+  const parsed = parseJsonRpcPayload(bodyUtf8);
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  return messages.some((item) => item !== null && typeof item === "object" && !Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, "error"));
 }

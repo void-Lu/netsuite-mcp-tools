@@ -61,7 +61,8 @@ describe("McpProxy local boundary", () => {
         host: "9832121-sb1.suitetalk.api.netsuite.com",
         authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
         tokenUrl: "https://example.invalid/token",
-        mcpUrl: `http://127.0.0.1:${address.port}/services/mcp`
+        mcpUrl: `http://127.0.0.1:${address.port}/services/mcp`,
+        mcpTargets: [{ kind: "suiteapp", id: "standard", url: `http://127.0.0.1:${address.port}/services/mcp` }]
       }
     }), new RedactedLogger(join(root, "logs")));
     try {
@@ -118,7 +119,8 @@ describe("McpProxy local boundary", () => {
         host: "9832121-sb1.suitetalk.api.netsuite.com",
         authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
         tokenUrl: "https://example.invalid/token",
-        mcpUrl: "https://example.invalid/mcp"
+        mcpUrl: "https://example.invalid/mcp",
+        mcpTargets: [{ kind: "suiteapp", id: "standard", url: "https://example.invalid/mcp" }]
       }
     }), new RedactedLogger(join(root, "logs")));
     const port = await proxy.start(0);
@@ -158,7 +160,8 @@ describe("McpProxy local boundary", () => {
           host: "9832121-sb1.suitetalk.api.netsuite.com",
           authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
           tokenUrl: "https://example.invalid/token",
-          mcpUrl: "https://example.invalid/mcp"
+          mcpUrl: "https://example.invalid/mcp",
+          mcpTargets: [{ kind: "suiteapp", id: "standard", url: "https://example.invalid/mcp" }]
         }
       }),
       new RedactedLogger(join(root, "logs"))

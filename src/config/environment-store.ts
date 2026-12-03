@@ -6,17 +6,21 @@ import {
   EnvironmentType,
   NetSuiteEnvironment,
   NetSuiteMcpError,
+  ToolsConfig,
   WorkspacePaths
 } from "../domain/types";
 import { atomicWriteFile, ensureDirectory, readTextIfExists, stableHash } from "../util/files";
+import { DEFAULT_SUITEAPP_ID, normalizeSuiteAppId } from "../net/endpoints";
 
-const LOCAL_GITIGNORE_RULES = ["/.netsuite-mcp/logs/", "/.vscode/mcp.json", "/.mcp.json"];
+const DATA_DIRECTORY_LOGS_GITIGNORE_RULE = "/.netsuite-mcp/logs/";
+const LOCAL_GITIGNORE_RULES = [DATA_DIRECTORY_LOGS_GITIGNORE_RULE, "/.vscode/mcp.json", "/.mcp.json"];
+const DATA_DIRECTORY_GITIGNORE_RULE = "/.netsuite-mcp";
 const LEGACY_GITIGNORE_RULES = ["/.netsuite-mcp/"];
 const TEMPLATE_ACCOUNT_ID = "YOUR_NETSUITE_ACCOUNT_ID";
 const PRODUCTION_FALLBACK_ACCOUNT_ID = "YOUR_PRODUCTION_ACCOUNT_ID";
-const TOP_LEVEL_FIELDS = ["workspaceId", "listener", "allocatedPorts", "environments"] as const;
+const TOP_LEVEL_FIELDS = ["workspaceId", "listener", "allocatedPorts", "toolsMode", "SuiteApps", "environments"] as const;
 const LEGACY_TOP_LEVEL_FIELDS = ["schemaVersion", ...TOP_LEVEL_FIELDS] as const;
-const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["workspaceId", "listener", "environments"] as const;
+const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["workspaceId", "listener", "toolsMode", "SuiteApps", "environments"] as const;
 const LISTENER_FIELDS = ["host", "port"] as const;
 const ENVIRONMENT_FIELDS = ["accountId", "environmentType", "profiles"] as const;
 const PROFILE_FIELDS = ["id", "status", "clientId", "createdAt", "verifiedAt"] as const;
@@ -74,6 +78,47 @@ export class EnvironmentStore {
 
   public async getState(): Promise<EnvironmentState> {
     return this.load();
+  }
+
+  public async getToolsConfig(): Promise<ToolsConfig> {
+    const state = await this.reload();
+    return { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] };
+  }
+
+  public async setToolsModeAll(): Promise<ToolsConfig> {
+    const state = await this.reload();
+    state.toolsMode = "all";
+    await this.save();
+    return this.getToolsConfig();
+  }
+
+  public async addSuiteApps(ids: readonly string[]): Promise<{ config: ToolsConfig; added: string[] }> {
+    const state = await this.reload();
+    const normalized = [...new Set(ids.map(normalizeSuiteAppId))];
+    const existing = new Set(state.SuiteApps);
+    const added = normalized.filter((id) => !existing.has(id));
+    state.SuiteApps = [...state.SuiteApps, ...added];
+    state.toolsMode = "suiteapps";
+    await this.save();
+    return { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, added };
+  }
+
+  public async removeSuiteApps(ids: readonly string[]): Promise<{ config: ToolsConfig; removed: string[] }> {
+    const state = await this.reload();
+    const selected = new Set(ids.map(normalizeSuiteAppId));
+    const removed = state.SuiteApps.filter((id) => selected.has(id));
+    state.SuiteApps = state.SuiteApps.filter((id) => !selected.has(id));
+    state.toolsMode = "suiteapps";
+    await this.save();
+    return { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, removed };
+  }
+
+  public async resetToolsConfig(): Promise<ToolsConfig> {
+    const state = await this.reload();
+    state.toolsMode = "suiteapps";
+    state.SuiteApps = [DEFAULT_SUITEAPP_ID];
+    await this.save();
+    return { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] };
   }
 
   public async ensureConfigurationTemplate(): Promise<ConfigurationTemplateResult> {
@@ -239,6 +284,8 @@ export class EnvironmentStore {
       workspaceId: stableHash(this.paths.workspaceRoot),
       listener: { host: "127.0.0.1", port: 0 },
       allocatedPorts: [],
+      toolsMode: "suiteapps",
+      SuiteApps: [DEFAULT_SUITEAPP_ID],
       environments: {}
     };
   }
@@ -279,9 +326,33 @@ export class EnvironmentStore {
       workspaceId: readDerivedString(raw, "workspaceId", stableHash(this.paths.workspaceRoot), () => { changed = true; }),
       listener: this.completeListener(raw.listener, () => { changed = true; }),
       allocatedPorts: this.completeAllocatedPorts(raw.allocatedPorts, () => { changed = true; }),
+      toolsMode: this.completeToolsMode(raw.toolsMode, () => { changed = true; }),
+      SuiteApps: this.completeSuiteApps(raw.SuiteApps, () => { changed = true; }),
       environments: this.completeEnvironments(raw.environments, () => { changed = true; })
     };
     return { state, changed };
+  }
+
+  private completeToolsMode(value: unknown, markChanged: () => void): EnvironmentState["toolsMode"] {
+    if (value === undefined) {
+      markChanged();
+      return "suiteapps";
+    }
+    if (value !== "suiteapps" && value !== "all") {
+      throw invalidEnvironmentSchema();
+    }
+    return value;
+  }
+
+  private completeSuiteApps(value: unknown, markChanged: () => void): string[] {
+    if (value === undefined) {
+      markChanged();
+      return [DEFAULT_SUITEAPP_ID];
+    }
+    if (!isSuiteApps(value)) {
+      throw invalidEnvironmentSchema();
+    }
+    return [...value];
   }
 
   private completeListener(value: unknown, markChanged: () => void): EnvironmentState["listener"] {
@@ -401,7 +472,7 @@ export class EnvironmentStore {
     const gitIgnorePath = join(this.paths.workspaceRoot, ".gitignore");
     const existing = (await readTextIfExists(gitIgnorePath)) ?? "";
     const retainedLines = existing.split(/\r?\n/).filter((line) => !LEGACY_GITIGNORE_RULES.includes(line.trim()));
-    const missing = LOCAL_GITIGNORE_RULES.filter((rule) => !retainedLines.includes(rule));
+    const missing = LOCAL_GITIGNORE_RULES.filter((rule) => !retainedLines.includes(rule) && !(rule === DATA_DIRECTORY_LOGS_GITIGNORE_RULE && retainedLines.includes(DATA_DIRECTORY_GITIGNORE_RULE)));
     if (missing.length > 0 || retainedLines.length !== existing.split(/\r?\n/).length) {
       const retained = retainedLines.join("\n").replace(/\s*$/, "");
       await atomicWriteFile(gitIgnorePath, `${retained}${retained ? "\n" : ""}${missing.join("\n")}\n`);
@@ -423,11 +494,13 @@ function parseEnvironmentState(content: string): EnvironmentState {
   }
   const current = { ...raw };
   delete current.schemaVersion;
+  if (current.toolsMode === undefined) current.toolsMode = "suiteapps";
+  if (current.SuiteApps === undefined) current.SuiteApps = [DEFAULT_SUITEAPP_ID];
   if (isEnvironmentState(current)) {
     return current;
   }
   if (isPreAllocationEnvironmentState(current)) {
-    return { ...current, allocatedPorts: [] };
+    return { ...current, allocatedPorts: [] } as EnvironmentState;
   }
   throw invalidEnvironmentSchema();
 }
@@ -449,6 +522,8 @@ function migrateLegacyState(raw: Record<string, unknown>): EnvironmentState {
     workspaceId: raw.workspaceId as string,
     listener: raw.listener as EnvironmentState["listener"],
     allocatedPorts: [],
+    toolsMode: "suiteapps",
+    SuiteApps: [DEFAULT_SUITEAPP_ID],
     environments: Object.fromEntries(Object.entries(raw.environments as Record<string, NetSuiteEnvironment>).map(([accountId, environment]) => [
       accountId,
       {
@@ -482,6 +557,8 @@ function migrateV2State(raw: Record<string, unknown>): EnvironmentState {
     workspaceId: v2State.workspaceId,
     listener: v2State.listener,
     allocatedPorts: v2State.allocatedPorts,
+    toolsMode: "suiteapps",
+    SuiteApps: [DEFAULT_SUITEAPP_ID],
     environments: Object.fromEntries(Object.entries(v2State.environments).map(([accountId, environment]) => [
       accountId,
       {
@@ -579,6 +656,7 @@ function readOptionalTimestamp(value: Record<string, unknown>, field: string): s
 function isEnvironmentState(value: unknown): value is EnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, TOP_LEVEL_FIELDS) &&
     typeof value.workspaceId === "string" &&
+    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) &&
     isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
@@ -588,6 +666,7 @@ type PreAllocationEnvironmentState = Omit<EnvironmentState, "allocatedPorts">;
 function isPreAllocationEnvironmentState(value: unknown): value is PreAllocationEnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, PRE_ALLOCATION_TOP_LEVEL_FIELDS) &&
     typeof value.workspaceId === "string" &&
+    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) &&
     isListener(value.listener) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
@@ -595,13 +674,13 @@ function isPreAllocationEnvironmentState(value: unknown): value is PreAllocation
 /** v2 结构验证：schemaVersion === 2，profile 含 access 字段。 */
 function isV2EnvironmentState(value: Record<string, unknown>): boolean {
   return hasOnlyKeys(value, LEGACY_TOP_LEVEL_FIELDS) && value.schemaVersion === 2 && typeof value.workspaceId === "string" &&
-    isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
+    hasValidOptionalToolsConfig(value) && isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isV2Environment(accountId, environment));
 }
 
 function isLegacyEnvironmentState(value: Record<string, unknown>): boolean {
   return hasOnlyKeys(value, LEGACY_TOP_LEVEL_FIELDS) && value.schemaVersion === 1 && typeof value.workspaceId === "string" &&
-    isListener(value.listener) && isRecord(value.environments) &&
+    hasValidOptionalToolsConfig(value) && isListener(value.listener) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isLegacyEnvironment(accountId, environment));
 }
 
@@ -654,6 +733,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function isSuiteApps(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((id) => typeof id === "string") &&
+    value.every((id) => {
+      try {
+        return normalizeSuiteAppId(id) === id;
+      } catch {
+        return false;
+      }
+    }) && new Set(value).size === value.length;
+}
+
+function hasValidOptionalToolsConfig(value: Record<string, unknown>): boolean {
+  const hasToolsMode = value.toolsMode !== undefined;
+  const hasSuiteApps = value.SuiteApps !== undefined;
+  return hasToolsMode === hasSuiteApps &&
+    (!hasToolsMode || (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps));
 }
 
 function nextSandboxAccountId(environments: Record<string, NetSuiteEnvironment>): string {

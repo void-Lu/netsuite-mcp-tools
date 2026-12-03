@@ -7,6 +7,8 @@ const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const MAX_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export class RedactedLogger {
+  private writeQueue = Promise.resolve();
+
   public constructor(private readonly logsDirectory: string) {}
 
   public async info(event: string, fields: Record<string, unknown> = {}): Promise<void> {
@@ -22,6 +24,12 @@ export class RedactedLogger {
   }
 
   private async write(level: "info" | "warn" | "error", event: string, fields: Record<string, unknown>): Promise<void> {
+    const write = this.writeQueue.then(() => this.writeNow(level, event, fields));
+    this.writeQueue = write.catch(() => undefined);
+    await write;
+  }
+
+  private async writeNow(level: "info" | "warn" | "error", event: string, fields: Record<string, unknown>): Promise<void> {
     await ensureDirectory(this.logsDirectory);
     await this.rotate();
     const file = join(this.logsDirectory, "netsuite-mcp.log");

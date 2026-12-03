@@ -2,7 +2,10 @@ docs
 .agents
 .claude
 .codex
-.github
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
 .trellis
 /.netsuite-mcp
 /.vscode/mcp.json

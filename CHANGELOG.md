@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.7] - 2026-12-03
+
+### 新增
+
+- **已连接看板管理 Custom Tools**：支持切换 NetSuite `/all`、按 SuiteApp `applicationId` 添加或移除工具，并初始化为标准 MCP Tools 列表。添加和切换前会先检查目标端点；多 SuiteApp 工具由本机代理聚合并按 SuiteApps 顺序处理重名。更新后需在 Agent 客户端刷新或重连 MCP。
+- **environment.json 工具配置**：新增顶层 `toolsMode` 与 `SuiteApps`，旧配置自动采用标准 SuiteApp 默认值。
+
 ## [0.3.6] - 2026-11-25
 
 ### 新增

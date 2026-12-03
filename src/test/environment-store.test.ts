@@ -46,7 +46,12 @@ describe("EnvironmentStore", () => {
     expect(profile).toMatchObject({ status: "draft", clientId: "" });
     expect(Object.keys(profile)).toEqual(["id", "status", "clientId", "createdAt"]);
     const persisted = await readFile(store.paths.environmentFile, "utf8");
-    expect(JSON.parse(persisted)).toMatchObject({ listener: { host: "127.0.0.1", port: 0 }, allocatedPorts: [] });
+    expect(JSON.parse(persisted)).toMatchObject({
+      listener: { host: "127.0.0.1", port: 0 },
+      allocatedPorts: [],
+      toolsMode: "suiteapps",
+      SuiteApps: ["com.netsuite.mcpstandardtools"]
+    });
     expect(JSON.parse(persisted)).not.toHaveProperty("schemaVersion");
     expect(persisted).not.toMatch(/certificate|private.?key|access.?token|refresh.?token|client.?secret/i);
   });
@@ -342,6 +347,16 @@ describe("EnvironmentStore", () => {
     expect(await readFile(join(root, ".gitignore"), "utf8")).toBe("/.vscode/mcp.json\n/.mcp.json\nnode_modules/\n/.netsuite-mcp/logs/\n");
   });
 
+  it("does not append a logs rule when the entire data directory is ignored", async () => {
+    const root = await createWorkspace();
+    const original = "/.netsuite-mcp\n/.vscode/mcp.json\n/.mcp.json\nnode_modules/\n";
+    await writeFile(join(root, ".gitignore"), original);
+    const store = new EnvironmentStore(root);
+    await store.createDraftProfile("9832121-sb1", "sandbox");
+
+    expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(original);
+  });
+
   it("rejects unknown sensitive fields without overwriting the original file", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
@@ -361,6 +376,77 @@ describe("EnvironmentStore", () => {
     await expect(store.ensureConfigurationTemplate()).rejects.toThrow("不是有效 JSON");
     await writeFile(store.paths.environmentFile, JSON.stringify({ listener: { host: "127.0.0.1", port: "53123" } }));
     await expect(store.ensureConfigurationTemplate()).rejects.toThrow("结构不受当前扩展支持");
+  });
+
+  it("defaults legacy tools settings and safely adds, switches, removes, and resets SuiteApps", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState()));
+
+    expect(await store.getToolsConfig()).toEqual({ toolsMode: "suiteapps", suiteApps: ["com.netsuite.mcpstandardtools"] });
+    expect(await store.addSuiteApps(["com.acme.tools", "com.acme.tools"])).toMatchObject({
+      config: { toolsMode: "suiteapps", suiteApps: ["com.netsuite.mcpstandardtools", "com.acme.tools"] },
+      added: ["com.acme.tools"]
+    });
+    expect(await store.setToolsModeAll()).toEqual({ toolsMode: "all", suiteApps: ["com.netsuite.mcpstandardtools", "com.acme.tools"] });
+    expect(await store.removeSuiteApps(["com.netsuite.mcpstandardtools", "com.acme.tools"])).toEqual({
+      config: { toolsMode: "suiteapps", suiteApps: [] }, removed: ["com.netsuite.mcpstandardtools", "com.acme.tools"]
+    });
+    expect(await store.resetToolsConfig()).toEqual({ toolsMode: "suiteapps", suiteApps: ["com.netsuite.mcpstandardtools"] });
+  });
+
+  it("rejects an invalid persisted SuiteApp without changing its bytes", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const original = JSON.stringify(persistedEnvironmentState({}, { toolsMode: "suiteapps", SuiteApps: ["../escape"] }));
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, original);
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it.each([
+    ["bad toolsMode", { toolsMode: "custom", SuiteApps: ["com.acme.tools"] }],
+    ["non-array SuiteApps", { toolsMode: "suiteapps", SuiteApps: "com.acme.tools" }],
+    ["duplicate SuiteApps", { toolsMode: "suiteapps", SuiteApps: ["com.acme.tools", "com.acme.tools"] }]
+  ])("rejects %s without changing the file", async (_label, tools) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const original = JSON.stringify(persistedEnvironmentState({}, tools));
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, original);
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it.each([1, 2])("rejects invalid SuiteApps on schema v%s without changing the file", async (schemaVersion) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const profileRecord = schemaVersion === 2
+      ? { id: "id", access: "read", status: "draft", clientId: "client", createdAt: "2026-01-01T00:00:00.000Z" }
+      : { id: "id", access: "read", status: "draft", clientId: "client", publicCertificatePath: "a", privateKeyPath: "b", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-01-01T00:00:00.000Z" };
+    const original = JSON.stringify({
+      schemaVersion,
+      workspaceId: "workspace-id",
+      listener: { host: "127.0.0.1", port: 0 },
+      ...(schemaVersion === 2 ? { allocatedPorts: [] } : {}),
+      toolsMode: "custom",
+      SuiteApps: ["com.acme.tools"],
+      environments: { "9832121-sb1": { accountId: "9832121-sb1", environmentType: "sandbox", profiles: [profileRecord] } }
+    });
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, original);
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it("preserves a manual clientId when adding SuiteApps from cached state", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    await store.getState();
+    const disk = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    disk.environments["9832121-sb1"].profiles[0].clientId = "manual-client";
+    await writeFile(store.paths.environmentFile, JSON.stringify(disk));
+    await store.addSuiteApps(["com.acme.tools"]);
+    expect((await store.findProfile(created.profile.id))?.profile.clientId).toBe("manual-client");
   });
 
   it("reverts a verified profile to registered on markRegistered", async () => {

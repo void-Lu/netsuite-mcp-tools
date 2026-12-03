@@ -11,6 +11,7 @@ import {
   shouldNormalizeJsonRpcErrorHttpStatus
 } from "../util/mcp-jsonrpc";
 import { isToolsListRequestBody, sanitizeToolsListResponseBody } from "../util/sanitize-mcp-tools";
+import { AggregateResult, McpAggregator } from "./mcp-aggregator";
 
 const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
 const HOP_BY_HOP_HEADERS = new Set(["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"]);
@@ -18,6 +19,7 @@ const HOP_BY_HOP_HEADERS = new Set(["connection", "keep-alive", "proxy-authentic
 export interface ProxyRoute {
   profile: ConnectionProfile;
   endpoints: NetSuiteEndpoints;
+  toolsSignature?: string;
 }
 
 export type ResolveProxyRoute = (profileId: string) => Promise<ProxyRoute | undefined>;
@@ -25,12 +27,17 @@ export type ResolveProxyRoute = (profileId: string) => Promise<ProxyRoute | unde
 export class McpProxy {
   private server: Server | undefined;
   private port: number | undefined;
+  private readonly aggregator: McpAggregator;
+  private readonly toolsSignatures = new Map<string, string>();
+  private readonly switchedProfiles = new Set<string>();
 
   public constructor(
     private readonly oauthClient: OAuthClient,
     private readonly resolveRoute: ResolveProxyRoute,
     private readonly logger: RedactedLogger
-  ) {}
+  ) {
+    this.aggregator = new McpAggregator(oauthClient, fetch, logger);
+  }
 
   public async start(port: number): Promise<number> {
     if (this.server?.listening) {
@@ -67,6 +74,9 @@ export class McpProxy {
   }
 
   public async stop(): Promise<void> {
+    this.aggregator.clearSessions();
+    this.toolsSignatures.clear();
+    this.switchedProfiles.clear();
     if (!this.server) {
       return;
     }
@@ -89,6 +99,10 @@ export class McpProxy {
 
   public getAuthorizationCallbackUrl(): string | undefined {
     return this.port ? `http://127.0.0.1:${this.port}/oauth/callback` : undefined;
+  }
+
+  public invalidateToolsConfig(profileId?: string): void {
+    this.aggregator.invalidate(profileId);
   }
 
   private async handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -120,6 +134,14 @@ export class McpProxy {
         this.respondMethodNotAllowed(response);
         return;
       }
+      const targets = route.endpoints.mcpTargets;
+      const signature = route.toolsSignature ?? targets.map((target) => target.id).join(",");
+      const previousSignature = this.toolsSignatures.get(route.profile.id);
+      if (previousSignature !== undefined && previousSignature !== signature) {
+        this.switchedProfiles.add(route.profile.id);
+        this.aggregator.invalidate(route.profile.id);
+      }
+      this.toolsSignatures.set(route.profile.id, signature);
       const body = await readRequestBody(request);
 
       // NetSuite advertises resources but rejects templates/list with HTTP 400
@@ -140,7 +162,20 @@ export class McpProxy {
         }
       }
 
-      await this.forward(route, request, response, localUrl.search, body);
+      const aggregateRoute = { ...route, endpoints: { ...route.endpoints, mcpTargets: targets }, toolsSignature: signature };
+      const sessionHeader = request.headers["mcp-session-id"];
+      const sessionId = Array.isArray(sessionHeader) ? sessionHeader[0] : sessionHeader;
+      if (targets.length === 1 && this.switchedProfiles.has(route.profile.id) && (rpc?.method === "initialize" || !sessionId)) {
+        this.switchedProfiles.delete(route.profile.id);
+        this.aggregator.clearSessions(route.profile.id);
+      }
+      if (targets.length === 0) {
+        this.writeAggregateResult(response, await this.aggregator.handleEmpty(aggregateRoute, request.method ?? "POST", body));
+      } else if (targets.length > 1 || this.switchedProfiles.has(route.profile.id)) {
+        this.writeAggregateResult(response, await this.aggregator.handle(aggregateRoute, request.method ?? "POST", body, sessionId));
+      } else {
+        await this.forward({ ...route, endpoints: { ...route.endpoints, mcpUrl: targets[0].url } }, request, response, localUrl.search, body);
+      }
     } catch (error) {
       await this.logger.error("proxy_request_failed", { message: error instanceof Error ? error.message : "unknown" });
       if (!response.headersSent) {
@@ -153,6 +188,13 @@ export class McpProxy {
         response.destroy(error instanceof Error ? error : undefined);
       }
     }
+  }
+
+  private writeAggregateResult(response: ServerResponse, result: AggregateResult): void {
+    const headers: Record<string, string> = { "cache-control": "no-store", ...result.headers };
+    if (result.body) headers["content-length"] = String(Buffer.byteLength(result.body));
+    response.writeHead(result.status, headers);
+    response.end(result.body);
   }
 
   private async forward(

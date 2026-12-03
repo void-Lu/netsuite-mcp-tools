@@ -1,12 +1,17 @@
 import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
-import { AgentTarget, EnvironmentType, NetSuiteMcpError } from "../domain/types";
-import { parseSuiteAppInput } from "../net/endpoints";
+import { AgentTarget, NetSuiteMcpError } from "../domain/types";
+import { isPlaceholderAccountId, parseSuiteAppInput } from "../net/endpoints";
 import { ProfileManager, ProfileSummary, SuiteAppCandidate, SuiteAppCandidateSource } from "../services/profile-manager";
+import { connectProfile, handleNeedsFixClick, openEnvironmentFile, openEnvironmentManager, promptFillClientIdAndConnect, runCreateEnvironmentWizard, showAndCopyRedirectUri } from "./environment-flows";
+
+export type NeedsFixReason =
+  | { kind: "proxy"; message?: string }
+  | { kind: "environment"; code: string; message: string };
 
 export type BarState =
-  | { kind: "needsFix" }
+  | { kind: "needsFix"; reason: NeedsFixReason }
   | { kind: "unconfigured"; hasValidConfig: boolean; profiles: ProfileSummary[] }
   | { kind: "connected"; profiles: ProfileSummary[] };
 
@@ -22,10 +27,6 @@ interface AgentPickItem extends vscode.QuickPickItem {
   target: AgentTarget;
 }
 
-interface EnvironmentTypePickItem extends vscode.QuickPickItem {
-  environmentType: EnvironmentType;
-}
-
 interface CustomToolsModePickItem extends vscode.QuickPickItem {
   value: "all" | "candidates" | "manual" | "preview";
 }
@@ -36,11 +37,12 @@ export function registerCommands(
   store: EnvironmentStore,
   configWriter: McpConfigWriter,
   refreshStatus: () => Promise<void>,
-  computeState: () => Promise<BarState>
+  computeState: () => Promise<BarState>,
+  recoverFromFailure: () => Promise<void> = async () => undefined
 ): void {
   context.subscriptions.push(
-    vscode.commands.registerCommand("netsuiteMcp.statusBarClick", () => runCommand(() => handleStatusBarClick(computeState, manager, store, configWriter, refreshStatus))),
-    vscode.commands.registerCommand("netsuiteMcp.configureProfile", () => runCommand(() => configureProfile(manager, store))),
+    vscode.commands.registerCommand("netsuiteMcp.statusBarClick", () => runCommand(() => handleStatusBarClick(computeState, manager, store, configWriter, refreshStatus, recoverFromFailure))),
+    vscode.commands.registerCommand("netsuiteMcp.configureProfile", () => runCommand(() => openEnvironmentManager(manager, refreshStatus))),
     vscode.commands.registerCommand("netsuiteMcp.startConnection", () => runCommand(() => startConnection(manager, refreshStatus))),
     vscode.commands.registerCommand("netsuiteMcp.generateClientConfig", () => runCommand(() => generateClientConfig(manager, store, configWriter))),
     vscode.commands.registerCommand("netsuiteMcp.disconnect", () => runCommand(() => disconnect(manager, refreshStatus)))
@@ -56,17 +58,15 @@ async function handleStatusBarClick(
   manager: ProfileManager,
   store: EnvironmentStore,
   configWriter: McpConfigWriter,
-  refreshStatus: () => Promise<void>
+  refreshStatus: () => Promise<void>,
+  recoverFromFailure: () => Promise<void>
 ): Promise<void> {
   const state = await computeState();
   switch (state.kind) {
     case "needsFix":
-      await vscode.window.showErrorMessage("本地代理启动失败。请重试或查看诊断日志。");
+      await handleNeedsFixClick(state.reason, manager, store, refreshStatus, recoverFromFailure);
       break;
     case "unconfigured":
-      if (!state.hasValidConfig) {
-        await configureProfile(manager, store);
-      }
       await showActionMenu(state, manager, store, configWriter, refreshStatus);
       break;
     case "connected":
@@ -90,21 +90,14 @@ async function showActionMenu(
 
   switch (state.kind) {
     case "unconfigured": {
-      const hasTestableProfile = state.profiles.some(({ profile }) => profile.clientId?.trim());
-      items.push({ label: "打开连接配置", action: () => configureProfile(manager, store) });
-      items.push({ label: "增加环境连接配置", action: () => addEnvironmentConfig(manager, store) });
-      if (hasTestableProfile) {
-        items.push({ label: "启动连接", action: () => startConnection(manager, refreshStatus) });
-      } else {
-        items.push({
-          label: "启动连接",
-          description: "(尚未配置 Client ID)",
-          action: async () => {
-            await vscode.window.showInformationMessage("尚未配置 Client ID。请先在 environment.json 中填写 Public Client ID 后再次点击。");
-          }
-        });
-      }
+      const hasRealEnvironment = state.profiles.some(({ environment }) => !isPlaceholderAccountId(environment.accountId));
+      const start = { label: "$(plug) 启动连接", action: () => startConnection(manager, refreshStatus) };
+      const add = { label: "$(add) 新增环境配置", action: () => runCreateEnvironmentWizard(manager, refreshStatus) };
+      items.push(...(hasRealEnvironment ? [start, add] : [add, start]));
+      if (hasRealEnvironment) items.push({ label: "管理环境配置", action: () => openEnvironmentManager(manager, refreshStatus) });
+      items.push({ label: "查看 / 复制 Redirect URI", action: () => showAndCopyRedirectUri(manager) });
       items.push({ label: "清理 MCP 配置", action: () => cleanMcpConfig(configWriter) });
+      items.push({ label: "高级：打开 environment.json", action: () => openEnvironmentFile(store) });
       break;
     }
     case "connected": {
@@ -125,9 +118,9 @@ async function showActionMenu(
         });
       }
       items.push({ label: "初始化 tools 列表", action: () => resetCustomTools(manager, refreshStatus) });
-      items.push({ label: "打开 environment.json", action: () => openEnvironmentFile(store) });
-      items.push({ label: "增加环境连接配置", action: () => addEnvironmentConfig(manager, store) });
+      items.push({ label: "管理环境配置", action: () => openEnvironmentManager(manager, refreshStatus) });
       items.push({ label: "清理 MCP 配置", action: () => cleanMcpConfig(configWriter) });
+      items.push({ label: "高级：打开 environment.json", action: () => openEnvironmentFile(store) });
       break;
     }
     case "needsFix":
@@ -303,69 +296,21 @@ async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Pr
 // 各操作实现
 // ---------------------------------------------------------------------------
 
-async function configureProfile(manager: ProfileManager, store: EnvironmentStore): Promise<void> {
-  const result = await store.ensureConfigurationTemplate();
-  const redirectUri = await manager.prepareAuthorizationCallback();
-  const document = await vscode.workspace.openTextDocument(vscode.Uri.file(store.paths.environmentFile));
-  await vscode.window.showTextDocument(document, { preview: false });
-  void vscode.window.showInformationMessage(
-    result === "initialized"
-      ? `已初始化 environment.json。请填写 accountId、环境、access 和 Public Client ID；不要编辑 profile id 或状态。Integration 必须为 Public Client、Authorization Code Grant、AI Connector Service scope，并配置 Redirect URI：${redirectUri}`
-      : result === "completed"
-        ? `已安全补全或迁移 environment.json，并保留 Client ID。请确认 Integration 使用 Public Client、Authorization Code Grant、AI Connector Service scope 与 Redirect URI：${redirectUri}`
-        : `已打开 environment.json。请确认 Public Client ID 与 NetSuite Integration 的 Redirect URI：${redirectUri}`
-  );
-}
-
-async function openEnvironmentFile(store: EnvironmentStore): Promise<void> {
-  const document = await vscode.workspace.openTextDocument(vscode.Uri.file(store.paths.environmentFile));
-  await vscode.window.showTextDocument(document, { preview: false });
-}
-
-async function addEnvironmentConfig(manager: ProfileManager, store: EnvironmentStore): Promise<void> {
-  const items: EnvironmentTypePickItem[] = [
-    { label: "沙盒（sandbox）", environmentType: "sandbox" },
-    { label: "生产（production）", environmentType: "production" }
-  ];
-  const selected = await vscode.window.showQuickPick(items, { title: "增加环境连接配置" });
-  if (!selected) {
-    return;
-  }
-
-  const result = await store.addEnvironmentTemplate(selected.environmentType);
-  if (result.status === "skipped") {
-    await openEnvironmentFile(store);
-    await vscode.window.showInformationMessage("已存在 production 环境配置，本次未新增。");
-    return;
-  }
-
-  const redirectUri = await manager.prepareAuthorizationCallback();
-  await openEnvironmentFile(store);
-  const productionNote = selected.environmentType === "production" ? "启动连接前仍会再次确认生产环境。" : "";
-  await vscode.window.showInformationMessage(
-    `已新增 ${selected.environmentType} 环境草稿：${result.accountId}。请同时替换 environments 下的键名与 accountId，并填写 Public Client ID。Redirect URI：${redirectUri}。${productionNote}`
-  );
-}
-
 async function startConnection(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要启动的 NetSuite 连接", (summary) => Boolean(summary.profile.clientId?.trim()));
+  const profiles = (await manager.listProfiles()).filter(({ environment }) => !isPlaceholderAccountId(environment.accountId));
+  if (profiles.length === 0) {
+    await runCreateEnvironmentWizard(manager, refreshStatus);
+    return;
+  }
+  const selected = await pickProfile(manager, "选择要启动的 NetSuite 连接", ({ environment }) => !isPlaceholderAccountId(environment.accountId));
   if (!selected) {
     return;
   }
-  if (selected.environment.environmentType === "production" && !await confirmProduction(selected.environment.accountId, "启动连接")) {
+  if (!selected.profile.clientId?.trim()) {
+    await promptFillClientIdAndConnect(manager, selected.profile, refreshStatus);
     return;
   }
-  const result = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: "请在浏览器完成 NetSuite 授权；随后执行零数据 MCP 健康检查…" },
-    () => manager.authorizeAndVerify(selected.profile.id, async (authorizationUrl) => vscode.env.openExternal(vscode.Uri.parse(authorizationUrl)))
-  );
-  await refreshStatus();
-  const failed = result.health.targetResults?.filter((target) => !target.ok) ?? [];
-  if (failed.length > 0) {
-    await vscode.window.showWarningMessage(`MCP 连接已建立，但以下 SuiteApp 暂不可用：${failed.map((target) => target.targetId).join("、")}。`);
-  } else {
-    await vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
-  }
+  await connectProfile(manager, selected.profile, refreshStatus);
 }
 
 async function generateClientConfig(
@@ -446,15 +391,6 @@ async function pickAgentTargets(title: string): Promise<AgentTarget[]> {
     canPickMany: true
   });
   return picked?.map((item) => item.target) ?? [];
-}
-
-async function confirmProduction(accountId: string, action = "执行操作"): Promise<boolean> {
-  const selected = await vscode.window.showWarningMessage(
-    `目标为 production：${accountId}。${action}会使用该生产账户对应的 NetSuite 权限。`,
-    { modal: true },
-    "确认生产环境"
-  );
-  return selected === "确认生产环境";
 }
 
 async function runCommand(action: () => Promise<void>): Promise<void> {

@@ -9,8 +9,8 @@ import {
   ToolsConfig,
   WorkspacePaths
 } from "../domain/types";
-import { atomicWriteFile, ensureDirectory, readTextIfExists, stableHash } from "../util/files";
-import { DEFAULT_SUITEAPP_ID, normalizeSuiteAppId } from "../net/endpoints";
+import { atomicWriteFile, ensureDirectory, readBytesIfExists, readTextIfExists, stableHash } from "../util/files";
+import { DEFAULT_SUITEAPP_ID, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, validatePublicClientId } from "../net/endpoints";
 
 const DATA_DIRECTORY_LOGS_GITIGNORE_RULE = "/.netsuite-mcp/logs/";
 const LOCAL_GITIGNORE_RULES = [DATA_DIRECTORY_LOGS_GITIGNORE_RULE, "/.vscode/mcp.json", "/.mcp.json"];
@@ -34,6 +34,30 @@ export type AddEnvironmentResult =
   | { status: "initialized" | "appended"; accountId: string }
   | { status: "skipped" };
 
+export interface CreateEnvironmentInput {
+  accountId: string;
+  environmentType: EnvironmentType;
+  clientId?: string;
+  replaceEmptyPlaceholder?: boolean;
+}
+export interface CreateEnvironmentResult {
+  environment: NetSuiteEnvironment;
+  profile: ConnectionProfile;
+  replacedPlaceholder?: string;
+}
+export interface UpdateEnvironmentPatch {
+  accountId?: string;
+  environmentType?: EnvironmentType;
+  clientId?: string;
+}
+export interface UpdateEnvironmentResult {
+  environment: NetSuiteEnvironment;
+  profile: ConnectionProfile;
+  changed: boolean;
+  credentialsInvalidated: boolean;
+  changedFields: Array<"accountId" | "environmentType" | "clientId">;
+}
+
 /**
  * 环境文件仅保存可审阅的 Public Client 元数据。本机 OAuth 的 state、PKCE
  * verifier、access/refresh token 均不写入此处。token 只进入注入的凭据存储。
@@ -41,6 +65,7 @@ export type AddEnvironmentResult =
 export class EnvironmentStore {
   public readonly paths: WorkspacePaths;
   private state: EnvironmentState | undefined;
+  private mutationQueue: Promise<void> = Promise.resolve();
 
   public constructor(workspaceRoot: string) {
     const resolvedRoot = resolve(workspaceRoot);
@@ -70,14 +95,78 @@ export class EnvironmentStore {
 
   public async save(): Promise<void> {
     const state = await this.load();
-    await ensureDirectory(this.paths.dataDirectory);
-    await ensureDirectory(this.paths.logsDirectory);
-    await atomicWriteFile(this.paths.environmentFile, `${JSON.stringify(state, null, 2)}\n`);
-    await this.ensureGitIgnore();
+    await this.enqueue(() => this.writeState(state));
   }
 
   public async getState(): Promise<EnvironmentState> {
     return this.load();
+  }
+
+  public getWorkspaceId(): string {
+    return this.state?.workspaceId ?? stableHash(this.paths.workspaceRoot);
+  }
+
+  public async createEnvironment(input: CreateEnvironmentInput): Promise<CreateEnvironmentResult> {
+    if (isPlaceholderAccountId(input.accountId)) {
+      throw new NetSuiteMcpError("invalid-account-id", "请输入真实的 NetSuite Account ID，不能使用模板占位符。");
+    }
+    const accountId = normalizeAccountId(input.accountId);
+    const clientId = validatePublicClientId(input.clientId ?? "");
+    return this.mutate((state) => {
+      if (Object.keys(state.environments).some((key) => !isPlaceholderAccountId(key) && safeNormalizeAccountId(key) === accountId)) {
+        throw new NetSuiteMcpError("duplicate-account-id", "该 NetSuite Account ID 已存在，请在「管理环境配置」中编辑现有环境。");
+      }
+      if (input.environmentType === "production" && Object.values(state.environments).some((env) => !isPlaceholderAccountId(env.accountId) && env.environmentType === "production")) {
+        throw new NetSuiteMcpError("production-already-exists", "当前工作区已存在 production 环境配置，请在「管理环境配置」中直接编辑。");
+      }
+      let replacedPlaceholder: string | undefined;
+      const entries = Object.entries(state.environments);
+      if (input.replaceEmptyPlaceholder !== false && entries.length === 1) {
+        const [key, env] = entries[0];
+        if (isPlaceholderAccountId(key) && env.profiles.every((profile) => profile.status === "draft" && !profile.clientId?.trim())) {
+          delete state.environments[key];
+          replacedPlaceholder = key;
+        }
+      }
+      const profile: ConnectionProfile = { id: randomUUID(), status: clientId ? "registered" : "draft", clientId, createdAt: new Date().toISOString() };
+      const environment: NetSuiteEnvironment = { accountId, environmentType: input.environmentType, profiles: [profile] };
+      state.environments[accountId] = environment;
+      return { result: { environment, profile, ...(replacedPlaceholder ? { replacedPlaceholder } : {}) }, changed: true };
+    });
+  }
+
+  public async updateEnvironment(profileId: string, patch: UpdateEnvironmentPatch): Promise<UpdateEnvironmentResult> {
+    return this.mutate((state) => {
+      const plan = planEnvironmentUpdate(state, profileId, patch);
+      if (!plan.result.changed) return { result: plan.result, changed: false };
+      if (plan.previousKey !== plan.result.environment.accountId) delete state.environments[plan.previousKey];
+      state.environments[plan.result.environment.accountId] = plan.result.environment;
+      return { result: plan.result, changed: true };
+    });
+  }
+
+  public async validateEnvironmentUpdate(profileId: string, patch: UpdateEnvironmentPatch): Promise<{ credentialsInvalidated: boolean }> {
+    const state = await this.reload();
+    return { credentialsInvalidated: planEnvironmentUpdate(state, profileId, patch).result.credentialsInvalidated };
+  }
+
+  public async backupAndResetCorrupted(): Promise<{ backupPath: string }> {
+    return this.enqueue(async () => {
+      const original = await readBytesIfExists(this.paths.environmentFile);
+      let backupPath = "";
+      if (original) {
+        const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+        backupPath = `${this.paths.environmentFile}.bak.${stamp}`;
+        let suffix = 1;
+        while (await readTextIfExists(backupPath) !== undefined) backupPath = `${this.paths.environmentFile}.bak.${stamp}.${suffix++}`;
+        await atomicWriteFile(backupPath, original);
+        const copied = await readBytesIfExists(backupPath);
+        if (!copied?.equals(original)) throw new Error("环境配置备份校验失败。");
+      }
+      this.state = this.createEmptyState();
+      await this.writeState(this.state);
+      return { backupPath };
+    });
   }
 
   public async getToolsConfig(): Promise<ToolsConfig> {
@@ -90,116 +179,93 @@ export class EnvironmentStore {
   }
 
   public async setToolsModeAll(): Promise<ToolsConfig> {
-    const state = await this.reload();
-    state.toolsMode = "all";
-    await this.save();
-    return this.getToolsConfig();
+    return this.mutate((state) => { state.toolsMode = "all"; return { result: { toolsMode: "all", suiteApps: [...state.SuiteApps] }, changed: true }; });
   }
 
   public async addSuiteApps(ids: readonly string[]): Promise<{ config: ToolsConfig; added: string[] }> {
-    const state = await this.reload();
     const normalized = [...new Set(ids.map(normalizeSuiteAppId))];
-    const existing = new Set(state.SuiteApps);
-    const added = normalized.filter((id) => !existing.has(id));
-    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, normalized);
-    state.SuiteApps = [...state.SuiteApps, ...added];
-    state.toolsMode = "suiteapps";
-    await this.save();
-    return { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, added };
+    return this.mutate((state) => {
+      const existing = new Set(state.SuiteApps);
+      const added = normalized.filter((id) => !existing.has(id));
+      state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, normalized);
+      state.SuiteApps = [...state.SuiteApps, ...added];
+      state.toolsMode = "suiteapps";
+      return { result: { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, added }, changed: true };
+    });
   }
 
   public async removeSuiteApps(ids: readonly string[]): Promise<{ config: ToolsConfig; removed: string[] }> {
-    const state = await this.reload();
     const selected = new Set(ids.map(normalizeSuiteAppId));
-    const removed = state.SuiteApps.filter((id) => selected.has(id));
-    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, removed);
-    state.SuiteApps = state.SuiteApps.filter((id) => !selected.has(id));
-    state.toolsMode = "suiteapps";
-    await this.save();
-    return { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, removed };
+    return this.mutate((state) => {
+      const removed = state.SuiteApps.filter((id) => selected.has(id));
+      state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, removed);
+      state.SuiteApps = state.SuiteApps.filter((id) => !selected.has(id));
+      state.toolsMode = "suiteapps";
+      return { result: { config: { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] }, removed }, changed: true };
+    });
   }
 
   public async resetToolsConfig(): Promise<ToolsConfig> {
-    const state = await this.reload();
-    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, state.SuiteApps);
-    state.toolsMode = "suiteapps";
-    state.SuiteApps = [DEFAULT_SUITEAPP_ID];
-    await this.save();
-    return { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] };
+    return this.mutate((state) => {
+      state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, state.SuiteApps);
+      state.toolsMode = "suiteapps";
+      state.SuiteApps = [DEFAULT_SUITEAPP_ID];
+      return { result: { toolsMode: "suiteapps", suiteApps: [...state.SuiteApps] }, changed: true };
+    });
   }
 
   public async ensureConfigurationTemplate(): Promise<ConfigurationTemplateResult> {
-    const existing = await readTextIfExists(this.paths.environmentFile);
-    if (existing === undefined || existing.trim().length === 0) {
-      this.state = this.createTemplateState();
-      await this.save();
-      return "initialized";
-    }
-    const completed = this.completeEnvironmentState(existing);
-    this.state = completed.state;
-    if (completed.changed) {
-      await this.save();
-      return "completed";
-    }
-    return "unchanged";
+    return this.enqueue(async () => {
+      const existing = await readTextIfExists(this.paths.environmentFile);
+      if (existing === undefined || existing.trim().length === 0) {
+        this.state = this.createTemplateState();
+        await this.writeState(this.state);
+        return "initialized";
+      }
+      const completed = this.completeEnvironmentState(existing);
+      this.state = completed.state;
+      if (completed.changed) await this.writeState(completed.state);
+      return completed.changed ? "completed" : "unchanged";
+    });
   }
 
   public async addEnvironmentTemplate(environmentType: EnvironmentType): Promise<AddEnvironmentResult> {
-    const content = await readTextIfExists(this.paths.environmentFile);
-    const initialized = content === undefined || content.trim().length === 0;
-    const state = initialized ? this.createEmptyState() : parseEnvironmentState(content);
-    const environments = Object.values(state.environments);
-    if (environmentType === "production" && environments.some((environment) => environment.environmentType === "production")) {
-      this.state = state;
-      return { status: "skipped" };
-    }
-
-    const accountId = environmentType === "sandbox"
-      ? nextSandboxAccountId(state.environments)
-      : nextProductionAccountId(state.environments);
-    state.environments[accountId] = {
-      accountId,
-      environmentType,
-      profiles: [this.createTemplateProfile()]
-    };
-    this.state = state;
-    await this.save();
-    return { status: initialized ? "initialized" : "appended", accountId };
+    return this.mutate<AddEnvironmentResult>((state) => {
+      const keys = Object.keys(state.environments);
+      if (environmentType === "production" && Object.values(state.environments).some((environment) => environment.environmentType === "production")) {
+        return { result: { status: "skipped" }, changed: false };
+      }
+      const accountId = environmentType === "sandbox" ? nextSandboxAccountId(state.environments) : nextProductionAccountId(state.environments);
+      state.environments[accountId] = { accountId, environmentType, profiles: [this.createTemplateProfile()] };
+      return { result: { status: keys.length === 0 ? "initialized" : "appended", accountId }, changed: true };
+    });
   }
 
   public async getEnvironment(accountId: string): Promise<NetSuiteEnvironment | undefined> {
     return (await this.load()).environments[accountId];
   }
 
-  public async findProfile(profileId: string): Promise<{ environment: NetSuiteEnvironment; profile: ConnectionProfile } | undefined> {
-    const state = await this.load();
-    for (const environment of Object.values(state.environments)) {
-      const profile = environment.profiles.find((candidate) => candidate.id === profileId);
-      if (profile) {
-        return { environment, profile };
-      }
-    }
-    return undefined;
+  public async findProfile(profileId: string, state?: EnvironmentState): Promise<{ environment: NetSuiteEnvironment; profile: ConnectionProfile } | undefined> {
+    const found = findProfileInState(state ?? await this.load(), profileId);
+    return found && { environment: found.environment, profile: found.profile };
   }
 
   public async createDraftProfile(
     accountId: string,
     environmentType: EnvironmentType
   ): Promise<{ environment: NetSuiteEnvironment; profile: ConnectionProfile }> {
-    const state = await this.load();
-    const environment = state.environments[accountId] ?? { accountId, environmentType, profiles: [] };
-    if (environment.environmentType !== environmentType) {
-      throw new NetSuiteMcpError("environment-type-mismatch", "该 accountId 已使用不同的环境标签，请先确认现有配置。");
-    }
-    const profile = this.createDraftProfileRecord();
-    environment.profiles.push(profile);
-    state.environments[accountId] = environment;
-    await this.save();
-    return { environment, profile };
+    return this.mutate((state) => {
+      const environment = state.environments[accountId] ?? { accountId, environmentType, profiles: [] };
+      if (environment.environmentType !== environmentType) throw new NetSuiteMcpError("environment-type-mismatch", "该 accountId 已使用不同的环境标签，请先确认现有配置。");
+      const profile = this.createDraftProfileRecord();
+      environment.profiles.push(profile);
+      state.environments[accountId] = environment;
+      return { result: { environment, profile }, changed: true };
+    });
   }
 
   public async registerProfile(profileId: string, clientId: string): Promise<ConnectionProfile> {
-    const normalizedClientId = clientId.trim();
+    const normalizedClientId = validatePublicClientId(clientId);
     if (!normalizedClientId) {
       throw new NetSuiteMcpError("profile-not-registered", "NetSuite Public Client ID 不能为空。");
     }
@@ -222,9 +288,7 @@ export class EnvironmentStore {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       throw new NetSuiteMcpError("invalid-port", "本地端口必须位于 1024 到 65535 之间。");
     }
-    const state = await this.load();
-    state.listener.port = port;
-    await this.save();
+    await this.mutate((state) => { state.listener.port = port; return { result: undefined, changed: true }; });
   }
 
   /**
@@ -235,12 +299,11 @@ export class EnvironmentStore {
     if (!isValidAllocatedPort(port)) {
       throw new NetSuiteMcpError("invalid-port", "已分配端口必须位于 1024 到 65535 之间。");
     }
-    const state = await this.load();
-    if (state.allocatedPorts.includes(port)) {
-      return;
-    }
-    state.allocatedPorts.push(port);
-    await this.save();
+    await this.mutate((state) => {
+      if (state.allocatedPorts.includes(port)) return { result: undefined, changed: false };
+      state.allocatedPorts.push(port);
+      return { result: undefined, changed: true };
+    });
   }
 
   /** 将其他 Windows 用户已成功登记的端口并入可共享的环境排除清单。 */
@@ -248,42 +311,61 @@ export class EnvironmentStore {
     if (!ports.every(isValidAllocatedPort)) {
       throw new NetSuiteMcpError("invalid-port", "已分配端口必须位于 1024 到 65535 之间。");
     }
-    const state = await this.load();
-    const merged = uniquePorts([...state.allocatedPorts, ...ports]);
-    if (merged.length === state.allocatedPorts.length) {
-      return;
-    }
-    state.allocatedPorts = merged;
-    await this.save();
+    await this.mutate((state) => {
+      const merged = uniquePorts([...state.allocatedPorts, ...ports]);
+      if (merged.length === state.allocatedPorts.length) return { result: undefined, changed: false };
+      state.allocatedPorts = merged;
+      return { result: undefined, changed: true };
+    });
   }
 
   public async removeProfile(profileId: string): Promise<{ environment: NetSuiteEnvironment; profile: ConnectionProfile }> {
-    const state = await this.load();
-    for (const [accountId, environment] of Object.entries(state.environments)) {
-      const index = environment.profiles.findIndex((candidate) => candidate.id === profileId);
-      if (index < 0) {
-        continue;
-      }
-      const [profile] = environment.profiles.splice(index, 1);
-      if (environment.profiles.length === 0) {
-        delete state.environments[accountId];
-      }
-      await this.save();
-      return { environment, profile };
-    }
-    throw new NetSuiteMcpError("profile-not-found", "找不到要移除的连接档案。");
+    return this.mutate((state) => {
+      const found = findProfileInState(state, profileId);
+      if (!found) throw new NetSuiteMcpError("profile-not-found", "找不到要移除的连接档案。");
+      const index = found.environment.profiles.findIndex((candidate) => candidate.id === profileId);
+      const [profile] = found.environment.profiles.splice(index, 1);
+      if (!found.environment.profiles.length) delete state.environments[found.key];
+      return { result: { environment: found.environment, profile }, changed: true };
+    });
   }
 
   private async updateProfile(profileId: string, updater: (profile: ConnectionProfile) => ConnectionProfile): Promise<ConnectionProfile> {
-    const found = await this.findProfile(profileId);
-    if (!found) {
-      throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
-    }
-    const index = found.environment.profiles.findIndex((profile) => profile.id === profileId);
-    const next = updater(found.profile);
-    found.environment.profiles[index] = next;
-    await this.save();
-    return next;
+    return this.mutate((state) => {
+      const found = findProfileInState(state, profileId);
+      if (!found) throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
+      const index = found.environment.profiles.findIndex((profile) => profile.id === profileId);
+      const next = updater(found.profile);
+      found.environment.profiles[index] = next;
+      return { result: next, changed: true };
+    });
+  }
+
+  private async mutate<T>(updater: (state: EnvironmentState) => { result: T; changed: boolean }): Promise<T> {
+    return this.enqueue(async () => {
+      const content = await readTextIfExists(this.paths.environmentFile);
+      const state = content?.trim() ? parseEnvironmentState(content) : this.createEmptyState();
+      const { result, changed } = updater(state);
+      if (changed) {
+        if (!isEnvironmentState(state)) throw invalidEnvironmentSchema();
+        await this.writeState(state);
+      }
+      this.state = state;
+      return result;
+    });
+  }
+
+  private async enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(operation, operation);
+    this.mutationQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async writeState(state: EnvironmentState): Promise<void> {
+    await ensureDirectory(this.paths.dataDirectory);
+    await ensureDirectory(this.paths.logsDirectory);
+    await atomicWriteFile(this.paths.environmentFile, `${JSON.stringify(state, null, 2)}\n`);
+    await this.ensureGitIgnore();
   }
 
   private createEmptyState(): EnvironmentState {
@@ -522,6 +604,64 @@ function parseEnvironmentState(content: string): EnvironmentState {
     return { ...current, allocatedPorts: [] } as EnvironmentState;
   }
   throw invalidEnvironmentSchema();
+}
+
+function findProfileInState(state: EnvironmentState, profileId: string): { key: string; environment: NetSuiteEnvironment; profile: ConnectionProfile } | undefined {
+  for (const [key, environment] of Object.entries(state.environments)) {
+    const profile = environment.profiles.find((candidate) => candidate.id === profileId);
+    if (profile) return { key, environment, profile };
+  }
+  return undefined;
+}
+
+function safeNormalizeAccountId(value: string): string {
+  try { return normalizeAccountId(value); } catch {
+    // Malformed legacy keys still need deterministic duplicate checks until an edit repairs them.
+    return value.trim().toLowerCase().replace(/_/g, "-");
+  }
+}
+
+function planEnvironmentUpdate(state: EnvironmentState, profileId: string, patch: UpdateEnvironmentPatch): { previousKey: string; result: UpdateEnvironmentResult } {
+  const found = findProfileInState(state, profileId);
+  if (!found) throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
+  const clientId = patch.clientId === undefined ? undefined : validatePublicClientId(patch.clientId);
+  if (patch.accountId !== undefined && isPlaceholderAccountId(patch.accountId)) {
+    throw new NetSuiteMcpError("invalid-account-id", "请输入真实的 NetSuite Account ID，不能使用模板占位符。");
+  }
+  const accountId = patch.accountId === undefined ? found.key : normalizeAccountId(patch.accountId);
+  const environmentType = patch.environmentType ?? found.environment.environmentType;
+  const nextClientId = clientId ?? found.profile.clientId?.trim() ?? "";
+  if (accountId !== found.key && Object.keys(state.environments).some((key) => key !== found.key && !isPlaceholderAccountId(key) && safeNormalizeAccountId(key) === accountId)) {
+    throw new NetSuiteMcpError("duplicate-account-id", "该 NetSuite Account ID 已存在，请选择其他账号。");
+  }
+  if (environmentType === "production" && Object.entries(state.environments).some(([key, environment]) => key !== found.key && !isPlaceholderAccountId(key) && environment.environmentType === "production")) {
+    throw new NetSuiteMcpError("production-already-exists", "当前工作区已存在 production 环境配置，请在「管理环境配置」中直接编辑。");
+  }
+  const accountChanged = accountId !== found.key;
+  const normalizedAccountChanged = isPlaceholderAccountId(found.key) || safeNormalizeAccountId(found.key) !== safeNormalizeAccountId(accountId);
+  const clientChanged = nextClientId !== (found.profile.clientId?.trim() ?? "");
+  const typeChanged = environmentType !== found.environment.environmentType;
+  const changedFields: UpdateEnvironmentResult["changedFields"] = [];
+  if (accountChanged) changedFields.push("accountId");
+  if (typeChanged) changedFields.push("environmentType");
+  if (clientChanged) changedFields.push("clientId");
+  const credentialsInvalidated = normalizedAccountChanged || clientChanged;
+  const profile: ConnectionProfile = {
+    ...found.profile,
+    clientId: nextClientId,
+    status: credentialsInvalidated ? (nextClientId ? "registered" : "draft") : found.profile.status
+  };
+  if (credentialsInvalidated) delete profile.verifiedAt;
+  const environment = {
+    ...found.environment,
+    accountId,
+    environmentType,
+    profiles: found.environment.profiles.map((candidate) => candidate.id === profileId ? profile : candidate)
+  };
+  return {
+    previousKey: found.key,
+    result: { environment, profile, changed: changedFields.length > 0, credentialsInvalidated, changedFields }
+  };
 }
 
 function parseEnvironmentDocument(content: string): unknown {

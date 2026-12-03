@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildNetSuiteEndpoints, inferEnvironmentType, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput, parseSuiteAppList } from "../net/endpoints";
+import { buildNetSuiteEndpoints, inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput, parseSuiteAppList, validatePublicClientId } from "../net/endpoints";
 
 describe("NetSuite endpoint construction", () => {
   it("normalizes sandbox account ids without accepting a custom host", () => {
@@ -22,6 +22,25 @@ describe("NetSuite endpoint construction", () => {
   it("uses the sandbox suffix only as an environment suggestion", () => {
     expect(inferEnvironmentType("9832121-sb2")).toBe("sandbox");
     expect(inferEnvironmentType("9832121")).toBe("production");
+  });
+
+  it("recognizes historical account placeholders but allows real IDs", () => {
+    expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID")).toBe(true);
+    expect(isPlaceholderAccountId("YOUR_PRODUCTION_ACCOUNT_ID")).toBe(true);
+    expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID-sb1")).toBe(true);
+    expect(isPlaceholderAccountId("1234567_SB1")).toBe(false);
+  });
+
+  it("validates public client IDs without echoing credential-like input", () => {
+    expect(validatePublicClientId(" ")).toBe("");
+    expect(validatePublicClientId("  abc123  ")).toBe("abc123");
+    for (const value of ["with space", "line\nbreak", "control\u0000character", "https://example.test", "-----BEGIN PRIVATE KEY-----", "Bearer secret", "eyJabc.def.ghi", "a".repeat(257)]) {
+      try { validatePublicClientId(value); throw new Error("expected invalid client ID"); }
+      catch (error) {
+        expect(error).toMatchObject({ code: "invalid-client-id" });
+        expect((error as Error).message).not.toContain(value);
+      }
+    }
   });
 
   it("parses SuiteApp IDs and builds all, multiple, and empty targets", () => {

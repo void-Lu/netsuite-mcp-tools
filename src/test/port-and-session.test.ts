@@ -335,6 +335,58 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(oauth.authorize).toHaveBeenCalledWith(expect.objectContaining({ id: created.profile.id }), expect.objectContaining({ accountId: "9832121-sb1" }), "http://127.0.0.1:53123/oauth/callback", expect.any(Function));
   });
 
+  it("returns a persisted Redirect URI without starting the proxy", async () => {
+    const store = new EnvironmentStore(await workspace("redirect-uri"));
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+    await expect(manager.getRedirectUri()).resolves.toBe("http://127.0.0.1:53123/oauth/callback");
+    expect(proxy.start).not.toHaveBeenCalled();
+  });
+
+  it("invalidates a restored session and proxy route after an external account edit", async () => {
+    const store = new EnvironmentStore(await workspace("external-env-edit"));
+    const created = await verifiedProfile(store);
+    const oauth = fakeOAuth();
+    (oauth.restorePersistedSession as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+    await manager.initialize();
+    const state = await store.reload();
+    const env = state.environments["9832121-sb1"];
+    delete state.environments["9832121-sb1"];
+    state.environments["9832121-sb2"] = { ...env, accountId: "9832121-sb2" };
+    await writeFile(store.paths.environmentFile, JSON.stringify(state));
+
+    const synced = await manager.syncWithDiskState();
+    expect(synced.invalidatedProfiles).toContain(created.profile.id);
+    expect(oauth.invalidate).toHaveBeenCalledWith(created.profile.id);
+    (oauth.hasActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(false);
+    expect(await manager.resolveProxyRoute(created.profile.id)).toBeUndefined();
+    expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
+  });
+
+  it.each(["external account edit", "external deletion"])("blocks proxy routing after a direct %s", async (change) => {
+    const store = new EnvironmentStore(await workspace(`route-${change.replace(/ /g, "-")}`));
+    const created = await verifiedProfile(store);
+    const oauth = fakeOAuth();
+    (oauth.restorePersistedSession as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+    await manager.initialize();
+    const state = await store.reload();
+    const environment = state.environments["9832121-sb1"];
+    delete state.environments["9832121-sb1"];
+    if (change === "external account edit") {
+      state.environments["9832121-sb2"] = { ...environment, accountId: "9832121-sb2" };
+    }
+    await writeFile(store.paths.environmentFile, JSON.stringify(state));
+
+    await expect(manager.resolveProxyRoute(created.profile.id)).resolves.toBeUndefined();
+
+    expect(oauth.invalidate).toHaveBeenCalledWith(created.profile.id);
+    expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
+  });
+
   it("delegates hasActiveSession to the OAuth client", async () => {
     const store = new EnvironmentStore(await workspace("has-session"));
     const profile = await store.createDraftProfile("9832121-sb1", "sandbox");
@@ -531,6 +583,137 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(oauth.invalidate).not.toHaveBeenCalled();
   });
 
+  it("keeps profile metadata unchanged when credential deletion fails before an account edit", async () => {
+    const store = new EnvironmentStore(await workspace("update-secret-locked"));
+    const created = await verifiedProfile(store);
+    const original = await readFile(store.paths.environmentFile, "utf8");
+    const oauth = fakeOAuth();
+    (oauth.deleteStoredToken as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("secret-locked"));
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy);
+
+    await expect(manager.updateEnvironment(created.profile.id, { accountId: "9832121-sb2" })).rejects.toThrow("secret-locked");
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it("preserves the active verified profile when only environment type changes", async () => {
+    const store = new EnvironmentStore(await workspace("update-env-type"));
+    const created = await verifiedProfile(store);
+    const oauth = fakeOAuth();
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+
+    const updated = await manager.updateEnvironment(created.profile.id, { environmentType: "production" });
+    expect(updated.profile.status).toBe("verified");
+    expect(updated.credentialsInvalidated).toBe(false);
+    expect(oauth.deleteStoredToken).not.toHaveBeenCalled();
+    expect(proxy.stop).not.toHaveBeenCalled();
+  });
+
+  it("clears credentials and session routing before a successful account/client edit", async () => {
+    const store = new EnvironmentStore(await workspace("update-account-client"));
+    const created = await verifiedProfile(store);
+    const secrets = memorySecrets({ [created.profile.id]: serializePersistedToken({ accessToken: "old-access", expiresAt: 1, refreshToken: "old-refresh" }) });
+    const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
+    const deleteSecret = vi.spyOn(secrets, "delete");
+    const invalidate = vi.spyOn(oauth, "invalidate");
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+
+    const updated = await manager.updateEnvironment(created.profile.id, { accountId: "9832121-sb2", clientId: "replacement-client" });
+
+    expect(secrets.data.has(created.profile.id)).toBe(false);
+    expect(deleteSecret.mock.invocationCallOrder[0]).toBeLessThan(invalidate.mock.invocationCallOrder[0]);
+    expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
+    expect(proxy.stop).toHaveBeenCalledOnce();
+    expect(updated).toMatchObject({ environment: { accountId: "9832121-sb2" }, profile: { id: created.profile.id, status: "registered", clientId: "replacement-client" }, credentialsInvalidated: true });
+    expect(updated.profile.verifiedAt).toBeUndefined();
+    expect(await store.findProfile(created.profile.id)).toMatchObject({ environment: { accountId: "9832121-sb2" } });
+  });
+
+  it("keeps the proxy running while another browser authorization is pending after deletion", async () => {
+    const store = new EnvironmentStore(await workspace("delete-pending"));
+    const created = await verifiedProfile(store);
+    const oauth = fakeOAuth(false);
+    (oauth.hasPendingAuthorizations as ReturnType<typeof vi.fn>).mockReturnValue(true);
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+
+    await manager.deleteEnvironment(created.profile.id);
+
+    expect(await store.findProfile(created.profile.id)).toBeUndefined();
+    expect(proxy.stop).not.toHaveBeenCalled();
+  });
+
+  it("stops the proxy after deleting the last environment when no authorization is pending", async () => {
+    const store = new EnvironmentStore(await workspace("delete-last-profile"));
+    const created = await verifiedProfile(store);
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+
+    await manager.deleteEnvironment(created.profile.id);
+
+    expect(await store.findProfile(created.profile.id)).toBeUndefined();
+    expect(proxy.stop).toHaveBeenCalledOnce();
+  });
+
+  it("keeps environment changes successful when audit log writes fail", async () => {
+    const store = new EnvironmentStore(await workspace("audit-write-failure"));
+    const logger = { info: vi.fn(async () => { throw new Error("log directory unavailable"); }) } as unknown as RedactedLogger;
+    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, logger);
+
+    const created = await manager.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox", clientId: "client-id" });
+    await expect(manager.updateEnvironment(created.profile.id, { clientId: "updated-client" })).resolves.toMatchObject({ profile: { status: "registered" } });
+    await expect(manager.deleteEnvironment(created.profile.id)).resolves.toBeDefined();
+    expect(logger.info).toHaveBeenCalledTimes(3);
+  });
+
+  it("redacts identifiers from create, update, delete, and reset audit events", async () => {
+    const store = new EnvironmentStore(await workspace("audit-events"));
+    const secrets = memorySecrets();
+    const logger = new RedactedLogger(store.paths.logsDirectory);
+    const manager = new ProfileManager(store, new OAuthClient(vi.fn<typeof fetch>(), secrets), {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, logger);
+    const originalClientId = "client-id-private-value";
+    const created = await manager.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox", clientId: originalClientId });
+    secrets.data.set(created.profile.id, serializePersistedToken({ accessToken: "access-token-private-value", expiresAt: 1, refreshToken: "refresh-token-private-value" }));
+    await manager.updateEnvironment(created.profile.id, { clientId: "updated-client-id" });
+    await manager.deleteEnvironment(created.profile.id);
+    await writeFile(store.paths.environmentFile, "{ broken json");
+    await manager.backupAndResetCorruptedEnvironment();
+
+    const log = await readFile(join(store.paths.logsDirectory, "netsuite-mcp.log"), "utf8");
+    expect(log).toContain("environment_created");
+    expect(log).toContain("environment_updated");
+    expect(log).toContain("environment_deleted");
+    expect(log).toContain("environment_reset_from_backup");
+    for (const sensitive of [created.profile.id, originalClientId, "updated-client-id", "access-token-private-value", "refresh-token-private-value", "session-id-private-value"]) {
+      expect(log).not.toContain(sensitive);
+    }
+  });
+
+  it("logs external session invalidation without raw identifiers or credentials", async () => {
+    const store = new EnvironmentStore(await workspace("audit-external-sync"));
+    const created = await verifiedProfile(store);
+    const oauth = fakeOAuth();
+    (oauth.restorePersistedSession as ReturnType<typeof vi.fn>).mockResolvedValue(true);
+    const logger = new RedactedLogger(store.paths.logsDirectory);
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, logger);
+    await manager.initialize();
+    const activeProfile = (await store.findProfile(created.profile.id))?.profile;
+    const state = await store.reload();
+    const environment = state.environments["9832121-sb1"];
+    delete state.environments["9832121-sb1"];
+    state.environments["9832121-sb2"] = { ...environment, accountId: "9832121-sb2" };
+    await writeFile(store.paths.environmentFile, JSON.stringify(state));
+
+    await manager.syncWithDiskState();
+
+    const log = await readFile(join(store.paths.logsDirectory, "netsuite-mcp.log"), "utf8");
+    expect(log).toContain("environment_session_invalidated");
+    for (const sensitive of [created.profile.id, activeProfile?.clientId ?? "", "access-token-private-value", "session-id-private-value"]) {
+      if (sensitive) expect(log).not.toContain(sensitive);
+    }
+  });
+
   it("removes the stored token before removing the profile", async () => {
     const store = new EnvironmentStore(await workspace("remove-secret"));
     const created = await verifiedProfile(store);
@@ -696,6 +879,7 @@ function fakeOAuth(session = true): OAuthClient {
     clear: vi.fn(),
     deleteStoredToken: vi.fn(async () => undefined),
     restorePersistedSession: vi.fn(async () => undefined),
+    hasPendingAuthorizations: vi.fn(() => false),
     hasActiveSession: vi.fn(() => session)
   } as unknown as OAuthClient;
 }

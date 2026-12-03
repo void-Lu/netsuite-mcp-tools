@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.0] - 2026-12-03
+
+### 新增
+
+- **环境配置看板**：通过状态栏原生向导新增环境，管理 Account ID、环境类型与 Public Client ID，并复制精确 Redirect URI；支持热更新、编辑、删除和损坏文件备份重置。
+- **并发配置保护**：环境写操作通过串行队列从磁盘重新加载后修改；原子写入临时文件名加入 UUID，避免并发冲突。
+- **凭据失效保护**：修改 Account ID 或 Client ID、删除环境时清除对应 SecretStorage 凭据与代理路由；外部文件变更会使不匹配的活跃会话立即失效。
+- **配置引导更新**：README 与设置指南改为看板主线，并补充 Cline、Antigravity 与 SecretStorage 续连说明。
+
+### 安全
+
+- 损坏的 `environment.json` 不会被静默覆盖；看板提供原文件修复与先备份再重置流程。
+- Public Client ID 拒绝 URL、空白、PEM、Bearer 与 JWT 特征输入，错误提示不回显输入内容。
+
 ## [0.3.8] - 2026-12-03
 
 ### 新增

@@ -9,7 +9,8 @@ import { PortManager } from "./services/port-manager";
 import { ProfileManager } from "./services/profile-manager";
 import { RedactedLogger } from "./services/redacted-logger";
 import { McpProxy } from "./transport/mcp-proxy";
-import { BarState, registerCommands } from "./ui/commands";
+import { BarState, NeedsFixReason, registerCommands } from "./ui/commands";
+import { NetSuiteMcpError } from "./domain/types";
 
 let activeManager: ProfileManager | undefined;
 
@@ -19,9 +20,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return;
   }
   const store = new EnvironmentStore(workspaceRoot);
-  const loaded = await store.load();
   const logger = new RedactedLogger(store.paths.logsDirectory);
-  const oauthClient = new OAuthClient(fetch, new VsCodeTokenSecretStore(context.secrets, loaded.workspaceId), logger);
+  const oauthClient = new OAuthClient(fetch, new VsCodeTokenSecretStore(context.secrets, () => store.getWorkspaceId()), logger);
   const healthCheck = new HealthCheckService(oauthClient, fetch, logger);
   const portManager = new PortManager(store, new VsCodeAllocatedPortRegistry());
   const profileManagerRef: { current?: ProfileManager } = {};
@@ -31,18 +31,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     logger
   );
   const configWriter = new McpConfigWriter(workspaceRoot);
-  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry());
+  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry(), logger);
   profileManagerRef.current = manager;
   activeManager = manager;
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "netsuiteMcp.statusBarClick";
   context.subscriptions.push(statusBar);
 
-  let proxyFailed = false;
+  let activationFailure: NeedsFixReason | undefined;
 
   const computeState = async (): Promise<BarState> => {
-    if (proxyFailed) {
-      return { kind: "needsFix" };
+    if (activationFailure) {
+      return { kind: "needsFix", reason: activationFailure };
     }
     const profiles = await manager.listProfiles();
     const active = profiles.filter(({ profile }) =>
@@ -59,7 +59,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     switch (state.kind) {
       case "needsFix":
         statusBar.text = "$(error) NetSuite MCP：需要修复";
-        statusBar.tooltip = "本地代理未启动。请重试或查看诊断日志。";
+        statusBar.tooltip = state.reason.kind === "environment" ? "environment.json 损坏或格式异常。点击查看修复选项。" : "本地代理未启动。点击重试或查看诊断日志。";
         break;
       case "connected":
         statusBar.text = "$(plug) NetSuite MCP：已连接";
@@ -75,7 +75,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     statusBar.show();
   };
 
-  registerCommands(context, manager, store, configWriter, refreshStatus, computeState);
+  const recoverFromFailure = async (): Promise<void> => {
+    activationFailure = undefined;
+    try {
+      await manager.initialize();
+    } catch (error) {
+      activationFailure = failureReason(error);
+    }
+    await refreshStatus();
+  };
+  registerCommands(context, manager, store, configWriter, refreshStatus, computeState, recoverFromFailure);
+  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceRoot, ".netsuite-mcp/environment.json"));
+  let syncTimer: NodeJS.Timeout | undefined;
+  const syncFromDisk = (): void => {
+    if (syncTimer) clearTimeout(syncTimer);
+    syncTimer = setTimeout(() => {
+      void manager.syncWithDiskState().then(async () => {
+        if (activationFailure?.kind === "environment") await recoverFromFailure();
+        else await refreshStatus();
+      }).catch(async (error: unknown) => {
+        activationFailure = failureReason(error);
+        await refreshStatus();
+      });
+    }, 300);
+  };
+  watcher.onDidChange(syncFromDisk);
+  watcher.onDidCreate(syncFromDisk);
+  watcher.onDidDelete(syncFromDisk);
+  context.subscriptions.push(watcher, new vscode.Disposable(() => { if (syncTimer) clearTimeout(syncTimer); }));
   context.subscriptions.push(new vscode.Disposable(() => {
     if (activeManager === manager) {
       activeManager = undefined;
@@ -84,15 +111,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   }));
 
   try {
+    await store.load();
     await manager.initialize();
     await refreshStatus();
     await logger.info("extension_activated");
   } catch (error) {
-    proxyFailed = true;
+    activationFailure = failureReason(error);
     await logger.error("extension_activation_failed", { message: error instanceof Error ? error.message : "unknown" });
-    statusBar.text = "$(error) NetSuite MCP：需要修复";
-    statusBar.tooltip = "本地代理未启动。请释放 environment.json 中登记的端口后重试，或查看诊断日志。";
-    statusBar.show();
+    await refreshStatus();
   }
 }
 
@@ -115,18 +141,25 @@ function getSupportedWorkspaceRoot(): string | undefined {
 class VsCodeTokenSecretStore implements TokenSecretStore {
   public constructor(
     private readonly secrets: vscode.SecretStorage,
-    private readonly workspaceId: string
+    private readonly workspaceId: () => string
   ) {}
 
   public async get(profileId: string): Promise<string | undefined> {
-    return this.secrets.get(tokenSecretKey(this.workspaceId, profileId));
+    return this.secrets.get(tokenSecretKey(this.workspaceId(), profileId));
   }
 
   public async set(profileId: string, value: string): Promise<void> {
-    await this.secrets.store(tokenSecretKey(this.workspaceId, profileId), value);
+    await this.secrets.store(tokenSecretKey(this.workspaceId(), profileId), value);
   }
 
   public async delete(profileId: string): Promise<void> {
-    await this.secrets.delete(tokenSecretKey(this.workspaceId, profileId));
+    await this.secrets.delete(tokenSecretKey(this.workspaceId(), profileId));
   }
+}
+
+function failureReason(error: unknown): NeedsFixReason {
+  if (error instanceof NetSuiteMcpError && (error.code === "invalid-environment-json" || error.code === "invalid-environment-schema")) {
+    return { kind: "environment", code: error.code, message: error.message };
+  }
+  return { kind: "proxy", message: error instanceof Error ? error.message : undefined };
 }

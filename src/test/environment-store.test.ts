@@ -11,6 +11,113 @@ afterEach(async () => {
 });
 
 describe("EnvironmentStore", () => {
+  it("creates normalized environments, preserves profile identity on edits, and enforces production uniqueness", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const created = await store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox", clientId: "client-1" });
+    expect(created.environment.accountId).toBe("1234567-sb1");
+    expect(created.profile.status).toBe("registered");
+    await expect(store.createEnvironment({ accountId: "1234567-sb1", environmentType: "sandbox" })).rejects.toMatchObject({ code: "duplicate-account-id" });
+    await expect(store.createEnvironment({ accountId: "1234567", environmentType: "production" })).resolves.toBeTruthy();
+    await expect(store.createEnvironment({ accountId: "7654321", environmentType: "production" })).rejects.toMatchObject({ code: "production-already-exists" });
+
+    const verified = await store.markVerified(created.profile.id);
+    const updated = await store.updateEnvironment(created.profile.id, { environmentType: "sandbox", clientId: "client-2" });
+    expect(updated.profile).toMatchObject({ id: verified.id, createdAt: verified.createdAt, status: "registered" });
+    expect(updated.profile.verifiedAt).toBeUndefined();
+    expect(updated.credentialsInvalidated).toBe(true);
+  });
+
+  it("rejects placeholder accounts and replaces a single empty placeholder template", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    await expect(store.createEnvironment({ accountId: "YOUR_NETSUITE_ACCOUNT_ID", environmentType: "sandbox" }))
+      .rejects.toMatchObject({ code: "invalid-account-id" });
+    await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+
+    const created = await store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox" });
+
+    expect(created.replacedPlaceholder).toBe("YOUR_NETSUITE_ACCOUNT_ID");
+    expect((await store.reload()).environments).toEqual({ "1234567-sb1": created.environment });
+  });
+
+  it("detects duplicates against legacy uppercase underscore keys", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState({
+      "9832121_SB1": {
+        accountId: "9832121_SB1",
+        environmentType: "sandbox",
+        profiles: [{ id: "legacy-profile", status: "draft", clientId: "", createdAt: "2026-01-01T00:00:00.000Z" }]
+      }
+    })));
+
+    await expect(store.createEnvironment({ accountId: "9832121-sb1", environmentType: "sandbox" }))
+      .rejects.toMatchObject({ code: "duplicate-account-id" });
+  });
+
+  it("updates both account keys and downgrades verified credentials", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const created = await store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox", clientId: "client-old" });
+    const verified = await store.markVerified(created.profile.id);
+
+    const updated = await store.updateEnvironment(created.profile.id, { accountId: "7654321_SB2" });
+    const state = await store.reload();
+
+    expect(state.environments).not.toHaveProperty("1234567-sb1");
+    expect(state.environments["7654321-sb2"].accountId).toBe("7654321-sb2");
+    expect(updated.profile).toMatchObject({ id: verified.id, status: "registered", clientId: "client-old" });
+    expect(updated.profile.verifiedAt).toBeUndefined();
+    expect(updated.credentialsInvalidated).toBe(true);
+  });
+
+  it("preserves verified metadata when only the environment type changes", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const created = await store.createEnvironment({ accountId: "1234567", environmentType: "production", clientId: "client-id" });
+    const verified = await store.markVerified(created.profile.id);
+
+    const updated = await store.updateEnvironment(created.profile.id, { environmentType: "sandbox" });
+    const persisted = await store.reload();
+
+    expect(updated.changed).toBe(true);
+    expect(updated.changedFields).toEqual(["environmentType"]);
+    expect(updated.profile).toMatchObject({ status: "verified", verifiedAt: verified.verifiedAt, id: verified.id });
+    expect(updated.credentialsInvalidated).toBe(false);
+    expect(persisted.environments["1234567"]).toMatchObject({
+      environmentType: "sandbox",
+      profiles: [{ id: verified.id, status: "verified", verifiedAt: verified.verifiedAt }]
+    });
+  });
+
+  it("skips disk writes for an unchanged environment update", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const created = await store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox", clientId: "client-id" });
+    const originalTime = (await stat(store.paths.environmentFile)).mtimeMs;
+
+    const result = await store.updateEnvironment(created.profile.id, { accountId: "1234567-sb1", environmentType: "sandbox", clientId: "client-id" });
+
+    expect(result.changed).toBe(false);
+    expect((await stat(store.paths.environmentFile)).mtimeMs).toBe(originalTime);
+  });
+
+  it("serializes concurrent mutations and backs up corrupt bytes before reset", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await Promise.all([
+      store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox" }),
+      store.addAllocatedPort(50001),
+      store.addSuiteApps(["com.acme.tools"])
+    ]);
+    expect((await store.getState()).allocatedPorts).toContain(50001);
+    expect((await store.getState()).SuiteApps).toContain("com.acme.tools");
+    expect(Object.keys((await store.getState()).environments)).toContain("1234567-sb1");
+
+    const corrupted = Buffer.from("{\r\n invalid json \x00", "utf8");
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, corrupted);
+    const { backupPath } = await store.backupAndResetCorrupted();
+    expect((await readFile(backupPath)).equals(corrupted)).toBe(true);
+    expect((await store.reload()).environments).toEqual({});
+  });
+
   it("keeps Public Client IDs for different account IDs in independent profiles", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);

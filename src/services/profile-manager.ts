@@ -1,5 +1,5 @@
 import { ConnectionProfile, EnvironmentType, HealthCheckResult, NetSuiteEnvironment, NetSuiteMcpError, ToolsConfig } from "../domain/types";
-import { EnvironmentStore } from "../config/environment-store";
+import { CreateEnvironmentInput, CreateEnvironmentResult, EnvironmentStore, UpdateEnvironmentPatch, UpdateEnvironmentResult } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
 import { buildNetSuiteEndpoints, DEFAULT_SUITEAPP_ID, normalizeAccountId, parseSuiteAppInput, parseSuiteAppList } from "../net/endpoints";
 import { AuthorizationBrowserOpener, OAuthClient } from "../net/oauth-client";
@@ -7,6 +7,8 @@ import { DiscoveredMcpTool, HealthCheckService } from "./health-check";
 import { SuiteAppHistoryRegistry, noOpSuiteAppHistoryRegistry } from "./suiteapp-history-registry";
 import { listenerPortOccupied, PortManager } from "./port-manager";
 import { McpProxy, ProxyRoute } from "../transport/mcp-proxy";
+import { RedactedLogger } from "./redacted-logger";
+import { redactIdentifier } from "../util/redaction";
 
 const MAX_PROXY_START_ATTEMPTS = 3;
 
@@ -50,8 +52,12 @@ export class ProfileManager {
     private readonly portManager: PortManager,
     private readonly proxy: McpProxy,
     private readonly configWriter?: McpConfigWriter,
-    private readonly suiteAppHistoryRegistry: SuiteAppHistoryRegistry = noOpSuiteAppHistoryRegistry
+    private readonly suiteAppHistoryRegistry: SuiteAppHistoryRegistry = noOpSuiteAppHistoryRegistry,
+    private readonly logger?: RedactedLogger
   ) {}
+
+  private readonly activeSessionSnapshots = new Map<string, { accountId: string; clientId: string }>();
+  private lastToolsSignature?: string;
 
   public async initialize(): Promise<void> {
     await this.portManager.synchronizeAllocatedPorts();
@@ -61,11 +67,15 @@ export class ProfileManager {
         continue;
       }
       try {
-        await this.oauthClient.restorePersistedSession(profile, buildNetSuiteEndpoints(environment.accountId));
+        if (await this.oauthClient.restorePersistedSession(profile, buildNetSuiteEndpoints(environment.accountId))) {
+          this.activeSessionSnapshots.set(profile.id, sessionSnapshot(environment, profile));
+        }
       } catch {
         // 单个档案恢复失败不能把激活标成代理故障。预期失败已在 OAuthClient 内消化。
       }
     }
+    const tools = await this.store.getToolsConfig();
+    this.lastToolsSignature = `${tools.toolsMode}:${tools.suiteApps.join(",")}`;
     if (profiles.some(({ profile }) => this.hasActiveSession(profile.id))) {
       await this.ensureProxyStarted();
     }
@@ -88,7 +98,7 @@ export class ProfileManager {
   public async authorizeAndVerify(profileId: string, openBrowser: AuthorizationBrowserOpener): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
     if (!found.profile.clientId?.trim()) {
-      throw new NetSuiteMcpError("profile-not-registered", "请先在 environment.json 填写 NetSuite Public Client ID。");
+      throw new NetSuiteMcpError("profile-not-registered", "请先在「管理环境配置」中填写 NetSuite Public Client ID。");
     }
     await this.ensureProxyStarted();
     const redirectUri = this.proxy.getAuthorizationCallbackUrl();
@@ -100,6 +110,7 @@ export class ProfileManager {
     await this.oauthClient.authorize(found.profile, endpoints, redirectUri, openBrowser);
     const health = await this.healthCheck.verify(found.profile, endpoints);
     const verified = await this.store.markVerified(profileId);
+    this.activeSessionSnapshots.set(profileId, sessionSnapshot(found.environment, verified));
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
     return { environment: found.environment, profile: verified, health };
@@ -114,6 +125,7 @@ export class ProfileManager {
     const found = await this.requireProfile(profileId);
     const health = await this.healthCheck.verify(found.profile, buildNetSuiteEndpoints(found.environment.accountId, await this.store.getToolsConfig()));
     const verified = await this.store.markVerified(profileId);
+    this.activeSessionSnapshots.set(profileId, sessionSnapshot(found.environment, verified));
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
     return { environment: found.environment, profile: verified, health };
@@ -124,6 +136,7 @@ export class ProfileManager {
     for (const { profile } of profiles) {
       await this.oauthClient.deleteStoredToken(profile.id);
       this.oauthClient.invalidate(profile.id);
+      this.activeSessionSnapshots.delete(profile.id);
       if (profile.status === "verified") {
         await this.store.markRegistered(profile.id);
       }
@@ -132,17 +145,91 @@ export class ProfileManager {
   }
 
   public async remove(profileId: string): Promise<ProfileSummary> {
+    return this.deleteEnvironment(profileId);
+  }
+
+  public async createEnvironment(input: CreateEnvironmentInput): Promise<CreateEnvironmentResult & { redirectUri: string }> {
+    const created = await this.store.createEnvironment(input);
+    const redirectUri = await this.getRedirectUri();
+    await this.logInfo("environment_created", { profileId: redactIdentifier(created.profile.id), environmentType: created.environment.environmentType, status: created.profile.status });
+    return { ...created, redirectUri };
+  }
+
+  public async previewEnvironmentUpdate(profileId: string, patch: UpdateEnvironmentPatch): Promise<{ willInvalidateCredentials: boolean; isActiveSession: boolean; wasVerified: boolean }> {
+    const state = await this.store.reload();
+    const found = await this.store.findProfile(profileId, state);
+    if (!found) throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
+    const { credentialsInvalidated } = await this.store.validateEnvironmentUpdate(profileId, patch);
+    return { willInvalidateCredentials: credentialsInvalidated, isActiveSession: this.oauthClient.hasActiveSession(profileId), wasVerified: found.profile.status === "verified" };
+  }
+
+  public async updateEnvironment(profileId: string, patch: UpdateEnvironmentPatch): Promise<UpdateEnvironmentResult> {
+    const preview = await this.previewEnvironmentUpdate(profileId, patch);
+    if (preview.willInvalidateCredentials) {
+      await this.oauthClient.deleteStoredToken(profileId);
+      this.invalidateSession(profileId);
+    }
+    const result = await this.store.updateEnvironment(profileId, patch);
+    if (result.credentialsInvalidated) await this.stopProxyIfUnused();
+    await this.logInfo("environment_updated", { profileId: redactIdentifier(profileId), environmentType: result.environment.environmentType, status: result.profile.status, changedFields: result.changedFields, credentialsInvalidated: result.credentialsInvalidated });
+    return result;
+  }
+
+  public async deleteEnvironment(profileId: string): Promise<ProfileSummary> {
+    const found = await this.requireProfile(profileId);
     await this.oauthClient.deleteStoredToken(profileId);
-    this.oauthClient.invalidate(profileId);
-    return this.store.removeProfile(profileId);
+    this.invalidateSession(profileId);
+    const removed = await this.store.removeProfile(profileId);
+    await this.stopProxyIfUnused();
+    await this.logInfo("environment_deleted", { profileId: redactIdentifier(profileId), environmentType: found.environment.environmentType });
+    return removed;
+  }
+
+  public async backupAndResetCorruptedEnvironment(): Promise<{ backupPath: string }> {
+    for (const profileId of this.activeSessionSnapshots.keys()) this.proxy.invalidateToolsConfig(profileId);
+    this.activeSessionSnapshots.clear();
+    await this.oauthClient.clear();
+    await this.proxy.stop();
+    const result = await this.store.backupAndResetCorrupted();
+    await this.logInfo("environment_reset_from_backup");
+    return result;
+  }
+
+  public async syncWithDiskState(): Promise<{ invalidatedProfiles: string[]; toolsChanged: boolean }> {
+    const state = await this.store.reload();
+    const invalidatedProfiles: string[] = [];
+    for (const [profileId, snapshot] of this.activeSessionSnapshots) {
+      const found = await this.store.findProfile(profileId, state);
+      if (!found || found.profile.status !== "verified" || !sameSnapshot(snapshot, found.environment, found.profile)) {
+        this.invalidateSession(profileId);
+        invalidatedProfiles.push(profileId);
+        await this.logInfo("environment_session_invalidated", { profileId: redactIdentifier(profileId), reason: found ? "environment_changed" : "environment_removed" });
+      }
+    }
+    const signature = `${state.toolsMode}:${state.SuiteApps.join(",")}`;
+    const toolsChanged = this.lastToolsSignature !== undefined && signature !== this.lastToolsSignature;
+    if (toolsChanged) this.proxy.invalidateToolsConfig();
+    this.lastToolsSignature = signature;
+    await this.stopProxyIfUnused();
+    return { invalidatedProfiles, toolsChanged };
   }
 
   public async resolveProxyRoute(profileId: string): Promise<ProxyRoute | undefined> {
-    const found = await this.store.findProfile(profileId);
-    if (!found || found.profile.status !== "verified" || !this.oauthClient.hasActiveSession(profileId)) {
+    const state = await this.store.reload();
+    const found = await this.store.findProfile(profileId, state);
+    const snapshot = this.activeSessionSnapshots.get(profileId);
+    if (!found || found.profile.status !== "verified") {
+      if (snapshot) this.invalidateSession(profileId);
       return undefined;
     }
-    const toolsConfig = await this.store.getToolsConfig();
+    if (!this.oauthClient.hasActiveSession(profileId)) {
+      return undefined;
+    }
+    if (snapshot && !sameSnapshot(snapshot, found.environment, found.profile)) {
+      this.invalidateSession(profileId);
+      return undefined;
+    }
+    const toolsConfig = { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] };
     return {
       profile: found.profile,
       endpoints: buildNetSuiteEndpoints(found.environment.accountId, toolsConfig),
@@ -284,6 +371,32 @@ export class ProfileManager {
     return `http://127.0.0.1:${port}/${profileId}/mcp`;
   }
 
+  private hasAnyActiveSession(): boolean {
+    return [...this.activeSessionSnapshots.keys()].some((profileId) => this.oauthClient.hasActiveSession(profileId));
+  }
+
+  private invalidateSession(profileId: string): void {
+    this.oauthClient.invalidate(profileId);
+    this.activeSessionSnapshots.delete(profileId);
+    this.proxy.invalidateToolsConfig(profileId);
+  }
+
+  private async stopProxyIfUnused(): Promise<void> {
+    if (!this.hasAnyActiveSession() && !this.oauthClient.hasPendingAuthorizations()) await this.proxy.stop();
+  }
+
+  private async logInfo(event: string, fields?: Record<string, unknown>): Promise<void> {
+    try {
+      await this.logger?.info(event, fields);
+    } catch {
+      // Logging is best effort; a disk failure must not undo a completed environment change.
+    }
+  }
+
+  public async getRedirectUri(): Promise<string> {
+    return `http://127.0.0.1:${await this.portManager.getOrAllocate()}/oauth/callback`;
+  }
+
   /** 为 NetSuite Integration 提供一个持久化的精确 loopback Redirect URI。 */
   public async prepareAuthorizationCallback(): Promise<string> {
     await this.ensureProxyStarted();
@@ -295,6 +408,7 @@ export class ProfileManager {
   }
 
   public async stop(): Promise<void> {
+    this.activeSessionSnapshots.clear();
     await this.oauthClient.clear();
     await this.proxy.stop();
   }
@@ -344,7 +458,8 @@ export class ProfileManager {
   }
 
   private async requireProfile(profileId: string): Promise<ProfileSummary> {
-    const found = await this.store.findProfile(profileId);
+    const state = await this.store.reload();
+    const found = await this.store.findProfile(profileId, state);
     if (!found) {
       throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
     }
@@ -363,4 +478,16 @@ export class ProfileManager {
 function isAddressInUse(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error &&
     (error as { code?: unknown }).code === "EADDRINUSE";
+}
+
+function sessionSnapshot(environment: NetSuiteEnvironment, profile: ConnectionProfile): { accountId: string; clientId: string } {
+  return { accountId: normalizeAccountId(environment.accountId), clientId: profile.clientId?.trim() ?? "" };
+}
+
+function sameSnapshot(snapshot: { accountId: string; clientId: string }, environment: NetSuiteEnvironment, profile: ConnectionProfile): boolean {
+  try { return snapshot.accountId === normalizeAccountId(environment.accountId) && snapshot.clientId === (profile.clientId?.trim() ?? ""); }
+  catch {
+    // Invalid external account edits cannot match a valid session snapshot.
+    return false;
+  }
 }

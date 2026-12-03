@@ -2,7 +2,7 @@
   "name": "netsuite-mcp-tools",
   "displayName": "NetSuite MCP Tools",
   "description": "通过本机浏览器 OAuth 2.0 Authorization Code + PKCE 代理将 NetSuite AI Connector 安全接入 VS Code MCP 客户端。",
-  "version": "0.3.8",
+  "version": "0.4.0",
   "publisher": "netsuite-mcp-tools",
   "license": "MIT",
   "repository": {
@@ -26,7 +26,7 @@
     "commands": [
       {
         "command": "netsuiteMcp.configureProfile",
-        "title": "NetSuite MCP：打开连接配置"
+        "title": "NetSuite MCP：管理环境配置"
       },
       {
         "command": "netsuiteMcp.startConnection",

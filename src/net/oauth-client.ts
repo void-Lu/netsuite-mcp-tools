@@ -335,6 +335,10 @@ export class OAuthClient {
     return this.cache.has(profileId);
   }
 
+  public hasPendingAuthorizations(): boolean {
+    return this.pendingAuthorizations.size > 0;
+  }
+
   private async getAccessTokenValue(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<TokenValue> {
     const cached = this.cache.get(profile.id);
     if (cached && cached.expiresAt - TOKEN_REFRESH_SKEW_MS > Date.now()) {

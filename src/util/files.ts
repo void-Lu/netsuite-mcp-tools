@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
@@ -17,9 +17,18 @@ export async function readTextIfExists(path: string): Promise<string | undefined
   }
 }
 
+export async function readBytesIfExists(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path);
+  } catch (error: unknown) {
+    if (isNodeError(error, "ENOENT")) return undefined;
+    throw error;
+  }
+}
+
 export async function atomicWriteFile(path: string, content: string | Uint8Array): Promise<void> {
   await ensureDirectory(dirname(path));
-  const temporaryPath = `${path}.${process.pid}.${Date.now()}.tmp`;
+  const temporaryPath = `${path}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, content, { mode: 0o600 });
   try {
     await rename(temporaryPath, path);

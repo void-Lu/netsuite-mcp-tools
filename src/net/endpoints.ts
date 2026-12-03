@@ -41,6 +41,23 @@ export function normalizeAccountId(value: string): string {
   return normalized;
 }
 
+export function isPlaceholderAccountId(value: string): boolean {
+  const normalized = value.trim().toLowerCase().replace(/_/g, "-");
+  return normalized === "your-netsuite-account-id" || normalized === "your-production-account-id" ||
+    /^your[-_]netsuite[-_]account[-_]id(?:[-_]sb\d+)?$/i.test(value.trim());
+}
+
+export function validatePublicClientId(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (trimmed.length > 256 || /\s/.test(trimmed) || [...trimmed].some((char) => char.charCodeAt(0) <= 31 || char.charCodeAt(0) === 127) || /^https?:\/\//i.test(trimmed) ||
+      /-----BEGIN\b/i.test(trimmed) || /^bearer\s/i.test(trimmed) ||
+      /^eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(trimmed)) {
+    throw new NetSuiteMcpError("invalid-client-id", "Public Client ID 格式无效：请填写 NetSuite Integration 的 Consumer Key / Client ID，不能包含空白、URL、私钥或 Token。");
+  }
+  return trimmed;
+}
+
 export function inferEnvironmentType(accountId: string): "sandbox" | "production" {
   return /-sb\d+$/.test(accountId) ? "sandbox" : "production";
 }

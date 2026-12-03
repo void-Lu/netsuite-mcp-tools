@@ -3,7 +3,7 @@ import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
 import { AgentTarget, EnvironmentType, NetSuiteMcpError } from "../domain/types";
 import { parseSuiteAppInput } from "../net/endpoints";
-import { ProfileManager, ProfileSummary } from "../services/profile-manager";
+import { ProfileManager, ProfileSummary, SuiteAppCandidate, SuiteAppCandidateSource } from "../services/profile-manager";
 
 export type BarState =
   | { kind: "needsFix" }
@@ -27,7 +27,7 @@ interface EnvironmentTypePickItem extends vscode.QuickPickItem {
 }
 
 interface CustomToolsModePickItem extends vscode.QuickPickItem {
-  value: "all" | "suiteapps";
+  value: "all" | "candidates" | "manual" | "preview";
 }
 
 export function registerCommands(
@@ -143,23 +143,102 @@ async function showActionMenu(
 async function addCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
   const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
   if (!selected) return;
+  const candidateList = await manager.listSuiteAppCandidates();
+  const { toolsMode, candidates } = candidateList;
+  const addableCount = candidates.filter((candidate) => !candidate.inSuiteApps).length;
   const choices: CustomToolsModePickItem[] = [
+    {
+      label: "从候选列表选择 SuiteApps",
+      description: toolsMode === "all"
+        ? "从预设与历史选择并切回 SuiteApps 模式"
+        : addableCount ? `${addableCount} 个可添加候选（内置预设与历史记录）` : "当前预设与历史候选均已启用，点击将进入手动输入",
+      value: "candidates"
+    },
+    { label: "手动输入 SuiteApp applicationId", description: "输入 com.xxx.yyy，多个以中英文逗号间隔，验证后自动记入候选", value: "manual" },
     { label: "全部 tools", description: "/services/mcp/v1/all", value: "all" },
-    { label: "特定 SuiteApps tools", description: "按 applicationId 添加端点", value: "suiteapps" }
+    { label: "预览当前账号 /all 可用 tools", description: "零数据探测当前 Role 可见工具，确认后再决定切换", value: "preview" }
   ];
   const choice = await vscode.window.showQuickPick(choices, { title: "添加 custom tools" });
   if (!choice) return;
   if (choice.value === "all") {
-    const outcome = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: "正在检查 NetSuite 全量 tools 端点…" },
-      () => manager.switchToAllTools(selected.profile.id)
-    );
-    await refreshStatus();
-    await vscode.window.showInformationMessage(`已切换为全部 tools（/services/mcp/v1/all，共 ${outcome.toolCount} 项），本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+    await switchToAllToolsAndNotify(manager, selected.profile.id, refreshStatus);
     return;
   }
+  if (choice.value === "preview") {
+    const preview = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: "正在预览当前账号 /all 可用 tools…" },
+      () => manager.previewAllTools(selected.profile.id)
+    );
+    const switchItem = { label: "$(arrow-swap) 切换为全部 tools（/services/mcp/v1/all）", description: "立即启用当前账号全部可见工具", action: "switch" };
+    const previewItems: Array<vscode.QuickPickItem & { action?: string }> = [];
+    if (preview.currentToolsMode !== "all") previewItems.push(switchItem, { label: "", kind: vscode.QuickPickItemKind.Separator });
+    if (!preview.customTools.length && !preview.standardTools.length) {
+      previewItems.push({ label: "$(info) 当前账号/Role 在 /all 下未返回可用工具", detail: "检查 SuiteApp 安装、<exposetoaiconnector> 与 Role 权限。" });
+    }
+    if (preview.customTools.length) {
+      previewItems.push({ label: `Custom Tools（非 ns_ 前缀，共 ${preview.customTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
+      previewItems.push(...preview.customTools.map((tool) => ({ label: tool.name, description: "自定义工具", detail: tool.description })));
+    }
+    if (preview.standardTools.length) {
+      previewItems.push({ label: `标准 MCP Tools（ns_ 前缀，共 ${preview.standardTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
+      previewItems.push(...preview.standardTools.map((tool) => ({ label: tool.name, description: "标准工具", detail: tool.description })));
+    }
+    const picked = await vscode.window.showQuickPick(previewItems, {
+      title: `NetSuite /all 可用工具预览（共 ${preview.totalCount} 项：自定义 ${preview.customTools.length} / 标准 ${preview.standardTools.length}）`,
+      placeHolder: "展示当前 Role 在 /all 下可见的工具名（含 SuiteApp 与 ACP 工具，不代表 SuiteApp ID）"
+    });
+    if (picked?.action === "switch") {
+      await switchToAllToolsAndNotify(manager, selected.profile.id, refreshStatus);
+    }
+    return;
+  }
+
+  let input: string | readonly string[] | undefined;
+  if (choice.value === "candidates") {
+    const visible = toolsMode === "all" ? candidates : candidates.filter((candidate) => !candidate.inSuiteApps);
+    if (!visible.length && toolsMode !== "all") {
+      await vscode.window.showInformationMessage("当前预设与历史候选均已启用，接下来输入新的 SuiteApp applicationId。");
+      input = await promptSuiteAppInput();
+    } else {
+      const picked = await vscode.window.showQuickPick(visible.map((candidate) => candidateQuickPickItem(candidate, toolsMode === "all")), {
+        title: "选择要添加的 SuiteApps",
+        canPickMany: true,
+        placeHolder: "可多选预设或历史 SuiteApp；未列出的请使用“手动输入 SuiteApp applicationId”"
+      });
+      if (!picked?.length) return;
+      input = picked.map(({ label }) => label);
+    }
+  } else {
+    input = await promptSuiteAppInput();
+  }
+  if (input === undefined) return;
+  await addSuiteAppsAndNotify(manager, selected.profile.id, input, refreshStatus);
+}
+
+function candidateQuickPickItem(candidate: SuiteAppCandidate, allMode: boolean): vscode.QuickPickItem {
+  const sourceLabels: Record<SuiteAppCandidateSource, string> = {
+    preset: "标准 MCP Tools",
+    workspace: "项目共享历史",
+    machine: "本机历史"
+  };
+  return {
+    label: candidate.id,
+    description: `${candidate.sources.map((source) => sourceLabels[source]).join(" · ")}${allMode && candidate.inSuiteApps ? " · 原 SuiteApps 保留项" : ""}`
+  };
+}
+
+async function switchToAllToolsAndNotify(manager: ProfileManager, profileId: string, refreshStatus: () => Promise<void>): Promise<void> {
+  const outcome = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "正在检查 NetSuite 全量 tools 端点…" },
+    () => manager.switchToAllTools(profileId)
+  );
+  await refreshStatus();
+  await vscode.window.showInformationMessage(`已切换为全部 tools（/services/mcp/v1/all，共 ${outcome.toolCount} 项），本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+}
+
+async function promptSuiteAppInput(): Promise<string | undefined> {
   const raw = await vscode.window.showInputBox({
-    title: "添加特定 SuiteApps tools",
+    title: "手动输入 SuiteApp applicationId",
     prompt: "输入格式为 applicationId（com.xxx.yyy），多个 applicationId 以英文或中文逗号间隔",
     placeHolder: "例如：com.netsuite.mcpstandardtools, com.company.customtools",
     validateInput: (value) => {
@@ -167,10 +246,18 @@ async function addCustomTools(manager: ProfileManager, refreshStatus: () => Prom
       catch (error) { return error instanceof Error ? error.message : "applicationId 无效。"; }
     }
   });
-  if (raw === undefined) return;
+  return raw;
+}
+
+async function addSuiteAppsAndNotify(
+  manager: ProfileManager,
+  profileId: string,
+  input: string | readonly string[],
+  refreshStatus: () => Promise<void>
+): Promise<void> {
   const outcome = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: "正在检查 SuiteApp tools 端点…" },
-    () => manager.addSuiteApps(selected.profile.id, raw)
+    () => manager.addSuiteApps(profileId, input)
   );
   await refreshStatus();
   const duplicate = outcome.duplicateToolNames.length ? `；重名工具按列表顺序保留首个定义：${outcome.duplicateToolNames.join("、")}` : "";

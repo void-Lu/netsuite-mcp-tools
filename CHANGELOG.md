@@ -4,6 +4,15 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.8] - 2026-12-03
+
+### 新增
+
+- **SuiteApp 候选与 `/all` 工具预览**：添加 custom tools 支持从内置、项目共享和本机历史候选中多选，保留手动输入，并可分页预览当前 Role 在 `/all` 下可见的工具。
+- **SuiteApp 候选历史**：`environment.json` 保存项目级 `knownSuiteApps`，VS Code 机器级 `netsuiteMcp.knownSuiteApps` 保存本机历史；本机历史不会反向写入项目配置。
+- **MCP 工具分页发现**：健康检查和 `/all` 预览完整读取 `tools/list` 的 `nextCursor` 页面，并限制最多 20 页。
+
+
 ## [0.3.7] - 2026-12-03
 
 ### 新增

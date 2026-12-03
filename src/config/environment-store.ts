@@ -18,9 +18,9 @@ const DATA_DIRECTORY_GITIGNORE_RULE = "/.netsuite-mcp";
 const LEGACY_GITIGNORE_RULES = ["/.netsuite-mcp/"];
 const TEMPLATE_ACCOUNT_ID = "YOUR_NETSUITE_ACCOUNT_ID";
 const PRODUCTION_FALLBACK_ACCOUNT_ID = "YOUR_PRODUCTION_ACCOUNT_ID";
-const TOP_LEVEL_FIELDS = ["workspaceId", "listener", "allocatedPorts", "toolsMode", "SuiteApps", "environments"] as const;
+const TOP_LEVEL_FIELDS = ["workspaceId", "listener", "allocatedPorts", "toolsMode", "SuiteApps", "knownSuiteApps", "environments"] as const;
 const LEGACY_TOP_LEVEL_FIELDS = ["schemaVersion", ...TOP_LEVEL_FIELDS] as const;
-const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["workspaceId", "listener", "toolsMode", "SuiteApps", "environments"] as const;
+const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["workspaceId", "listener", "toolsMode", "SuiteApps", "knownSuiteApps", "environments"] as const;
 const LISTENER_FIELDS = ["host", "port"] as const;
 const ENVIRONMENT_FIELDS = ["accountId", "environmentType", "profiles"] as const;
 const PROFILE_FIELDS = ["id", "status", "clientId", "createdAt", "verifiedAt"] as const;
@@ -85,6 +85,10 @@ export class EnvironmentStore {
     return { toolsMode: state.toolsMode, suiteApps: [...state.SuiteApps] };
   }
 
+  public async getKnownSuiteApps(): Promise<string[]> {
+    return [...(await this.reload()).knownSuiteApps];
+  }
+
   public async setToolsModeAll(): Promise<ToolsConfig> {
     const state = await this.reload();
     state.toolsMode = "all";
@@ -97,6 +101,7 @@ export class EnvironmentStore {
     const normalized = [...new Set(ids.map(normalizeSuiteAppId))];
     const existing = new Set(state.SuiteApps);
     const added = normalized.filter((id) => !existing.has(id));
+    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, normalized);
     state.SuiteApps = [...state.SuiteApps, ...added];
     state.toolsMode = "suiteapps";
     await this.save();
@@ -107,6 +112,7 @@ export class EnvironmentStore {
     const state = await this.reload();
     const selected = new Set(ids.map(normalizeSuiteAppId));
     const removed = state.SuiteApps.filter((id) => selected.has(id));
+    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, removed);
     state.SuiteApps = state.SuiteApps.filter((id) => !selected.has(id));
     state.toolsMode = "suiteapps";
     await this.save();
@@ -115,6 +121,7 @@ export class EnvironmentStore {
 
   public async resetToolsConfig(): Promise<ToolsConfig> {
     const state = await this.reload();
+    state.knownSuiteApps = mergeKnownSuiteApps(state.knownSuiteApps, state.SuiteApps);
     state.toolsMode = "suiteapps";
     state.SuiteApps = [DEFAULT_SUITEAPP_ID];
     await this.save();
@@ -286,6 +293,7 @@ export class EnvironmentStore {
       allocatedPorts: [],
       toolsMode: "suiteapps",
       SuiteApps: [DEFAULT_SUITEAPP_ID],
+      knownSuiteApps: [],
       environments: {}
     };
   }
@@ -328,6 +336,7 @@ export class EnvironmentStore {
       allocatedPorts: this.completeAllocatedPorts(raw.allocatedPorts, () => { changed = true; }),
       toolsMode: this.completeToolsMode(raw.toolsMode, () => { changed = true; }),
       SuiteApps: this.completeSuiteApps(raw.SuiteApps, () => { changed = true; }),
+      knownSuiteApps: this.completeKnownSuiteApps(raw.knownSuiteApps, () => { changed = true; }),
       environments: this.completeEnvironments(raw.environments, () => { changed = true; })
     };
     return { state, changed };
@@ -352,6 +361,15 @@ export class EnvironmentStore {
     if (!isSuiteApps(value)) {
       throw invalidEnvironmentSchema();
     }
+    return [...value];
+  }
+
+  private completeKnownSuiteApps(value: unknown, markChanged: () => void): string[] {
+    if (value === undefined) {
+      markChanged();
+      return [];
+    }
+    if (!isSuiteApps(value)) throw invalidEnvironmentSchema();
     return [...value];
   }
 
@@ -496,6 +514,7 @@ function parseEnvironmentState(content: string): EnvironmentState {
   delete current.schemaVersion;
   if (current.toolsMode === undefined) current.toolsMode = "suiteapps";
   if (current.SuiteApps === undefined) current.SuiteApps = [DEFAULT_SUITEAPP_ID];
+  if (current.knownSuiteApps === undefined) current.knownSuiteApps = [];
   if (isEnvironmentState(current)) {
     return current;
   }
@@ -524,6 +543,7 @@ function migrateLegacyState(raw: Record<string, unknown>): EnvironmentState {
     allocatedPorts: [],
     toolsMode: "suiteapps",
     SuiteApps: [DEFAULT_SUITEAPP_ID],
+    knownSuiteApps: knownSuiteAppsForMigration(raw),
     environments: Object.fromEntries(Object.entries(raw.environments as Record<string, NetSuiteEnvironment>).map(([accountId, environment]) => [
       accountId,
       {
@@ -559,6 +579,7 @@ function migrateV2State(raw: Record<string, unknown>): EnvironmentState {
     allocatedPorts: v2State.allocatedPorts,
     toolsMode: "suiteapps",
     SuiteApps: [DEFAULT_SUITEAPP_ID],
+    knownSuiteApps: knownSuiteAppsForMigration(raw),
     environments: Object.fromEntries(Object.entries(v2State.environments).map(([accountId, environment]) => [
       accountId,
       {
@@ -656,7 +677,7 @@ function readOptionalTimestamp(value: Record<string, unknown>, field: string): s
 function isEnvironmentState(value: unknown): value is EnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, TOP_LEVEL_FIELDS) &&
     typeof value.workspaceId === "string" &&
-    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) &&
+    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) && isSuiteApps(value.knownSuiteApps) &&
     isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
@@ -666,7 +687,7 @@ type PreAllocationEnvironmentState = Omit<EnvironmentState, "allocatedPorts">;
 function isPreAllocationEnvironmentState(value: unknown): value is PreAllocationEnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, PRE_ALLOCATION_TOP_LEVEL_FIELDS) &&
     typeof value.workspaceId === "string" &&
-    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) &&
+    (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps) && isSuiteApps(value.knownSuiteApps) &&
     isListener(value.listener) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
@@ -750,7 +771,16 @@ function hasValidOptionalToolsConfig(value: Record<string, unknown>): boolean {
   const hasToolsMode = value.toolsMode !== undefined;
   const hasSuiteApps = value.SuiteApps !== undefined;
   return hasToolsMode === hasSuiteApps &&
-    (!hasToolsMode || (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps));
+    (!hasToolsMode || (value.toolsMode === "suiteapps" || value.toolsMode === "all") && isSuiteApps(value.SuiteApps)) &&
+    (value.knownSuiteApps === undefined || isSuiteApps(value.knownSuiteApps));
+}
+
+function knownSuiteAppsForMigration(value: Record<string, unknown>): string[] {
+  return value.knownSuiteApps === undefined ? [] : [...value.knownSuiteApps as string[]];
+}
+
+function mergeKnownSuiteApps(existing: readonly string[], added: readonly string[]): string[] {
+  return [...new Set([...existing, ...added].filter((id) => id !== DEFAULT_SUITEAPP_ID))];
 }
 
 function nextSandboxAccountId(environments: Record<string, NetSuiteEnvironment>): string {

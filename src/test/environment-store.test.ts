@@ -50,7 +50,8 @@ describe("EnvironmentStore", () => {
       listener: { host: "127.0.0.1", port: 0 },
       allocatedPorts: [],
       toolsMode: "suiteapps",
-      SuiteApps: ["com.netsuite.mcpstandardtools"]
+      SuiteApps: ["com.netsuite.mcpstandardtools"],
+      knownSuiteApps: []
     });
     expect(JSON.parse(persisted)).not.toHaveProperty("schemaVersion");
     expect(persisted).not.toMatch(/certificate|private.?key|access.?token|refresh.?token|client.?secret/i);
@@ -199,6 +200,7 @@ describe("EnvironmentStore", () => {
       schemaVersion: 1,
       workspaceId: "workspace-id",
       listener: { host: "127.0.0.1", port: 53123 },
+      knownSuiteApps: ["com.team.tools"],
       environments: {
         "9832121-sb1": {
           accountId: "9832121-sb1",
@@ -218,6 +220,7 @@ describe("EnvironmentStore", () => {
     const persisted = await readFile(store.paths.environmentFile, "utf8");
     expect(JSON.parse(persisted)).not.toHaveProperty("schemaVersion");
     expect(JSON.parse(persisted).allocatedPorts).toEqual([]);
+    expect(JSON.parse(persisted).knownSuiteApps).toEqual(["com.team.tools"]);
     expect(JSON.parse(persisted).allocatedPorts).toEqual([]);
     expect(persisted).toContain("legacy-client");
     expect(persisted).not.toMatch(/certificate|privateKey|expiresAt|access/);
@@ -248,6 +251,7 @@ describe("EnvironmentStore", () => {
     expect(await store.ensureConfigurationTemplate()).toBe("completed");
     const state = await store.getState();
     expect(state).not.toHaveProperty("schemaVersion");
+    expect(state.knownSuiteApps).toEqual([]);
     const profiles = state.environments["9832121-sb1"].profiles;
     expect(profiles).toHaveLength(1);
     expect(profiles[0]).toMatchObject({ id: "read-profile", status: "verified", clientId: "read-client" });
@@ -394,6 +398,71 @@ describe("EnvironmentStore", () => {
       config: { toolsMode: "suiteapps", suiteApps: [] }, removed: ["com.netsuite.mcpstandardtools", "com.acme.tools"]
     });
     expect(await store.resetToolsConfig()).toEqual({ toolsMode: "suiteapps", suiteApps: ["com.netsuite.mcpstandardtools"] });
+    expect(await store.getKnownSuiteApps()).toEqual(["com.acme.tools"]);
+  });
+
+  it.each([
+    ["non-array", "com.acme.tools"],
+    ["invalid ID", ["../escape"]],
+    ["non-normalized ID", ["Com.Acme.Tools"]],
+    ["duplicates", ["com.acme.tools", "com.acme.tools"]]
+  ])("rejects %s knownSuiteApps without changing the file", async (_label, knownSuiteApps) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const original = JSON.stringify(persistedEnvironmentState({}, { toolsMode: "suiteapps", SuiteApps: ["com.netsuite.mcpstandardtools"], knownSuiteApps }));
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, original);
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it.each([1, 2])("rejects invalid knownSuiteApps in schema v%i without changing bytes", async (schemaVersion) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const legacy = {
+      schemaVersion,
+      workspaceId: "workspace-id",
+      listener: { host: "127.0.0.1", port: 53123 },
+      allocatedPorts: [],
+      knownSuiteApps: ["Com.Acme.Tools"],
+      environments: {
+        "9832121-sb1": {
+          accountId: "9832121-sb1",
+          environmentType: "sandbox",
+          profiles: schemaVersion === 1
+            ? [{ id: "profile", access: "read", status: "registered", clientId: "keep", certificateId: "cert", publicCertificatePath: "cert.pub", privateKeyPath: "cert.key", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-01-01T00:00:00.000Z" }]
+            : [{ id: "profile", access: "read", status: "registered", clientId: "keep", createdAt: "2026-01-01T00:00:00.000Z" }]
+        }
+      }
+    };
+    const original = JSON.stringify(legacy);
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, original);
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it.each(["remove", "reset"])("records pre-existing SuiteApps when tools are %s", async (action) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState({}, {
+      toolsMode: "suiteapps",
+      SuiteApps: ["com.netsuite.mcpstandardtools", "com.old.tools"]
+    })));
+    if (action === "remove") await store.removeSuiteApps(["com.old.tools"]);
+    else await store.resetToolsConfig();
+    expect(await store.getKnownSuiteApps()).toEqual(["com.old.tools"]);
+  });
+
+  it("completes a legacy current file with empty knownSuiteApps and preserves its clientId", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const state = persistedEnvironmentState({ "9832121-sb1": {
+      accountId: "9832121-sb1", environmentType: "sandbox",
+      profiles: [{ id: "profile", status: "registered", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z" }]
+    } });
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(state));
+    expect(await store.ensureConfigurationTemplate()).toBe("completed");
+    expect((await store.getState()).knownSuiteApps).toEqual([]);
+    expect((await store.findProfile("profile"))?.profile.clientId).toBe("keep-client");
   });
 
   it("rejects an invalid persisted SuiteApp without changing its bytes", async () => {

@@ -2,7 +2,7 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.3.7**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.3.8**。版本变更详见 `CHANGELOG.md`。
 
 > 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration，授权码、PKCE verifier、state、access token 与 refresh token 只在当前 VS Code Extension Host 内存中存在。
 
@@ -39,7 +39,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 未连接看板在 **打开连接配置** 下方提供 **增加环境连接配置**；已连接看板在 **打开 environment.json** 下方提供相同操作。选择 sandbox 或 production 后会追加草稿配置；已有 production 时会跳过。sandbox 按已有 `sb` 最大编号继续补号。
 
-已连接看板在 **断开连接** 下方提供 **添加 custom tools**、**移除 tools** 和 **初始化 tools 列表**。添加全部 tools 会先检查 `/services/mcp/v1/all`；添加 SuiteApp 时输入一个或多个 applicationId，扩展会先检查目标端点，成功后保存并热更新本机代理。移除操作支持清空 SuiteApps 列表；初始化会恢复 `com.netsuite.mcpstandardtools`。每次更新后，请在 Agent 客户端刷新或重连 MCP 以重新发现工具。
+已连接看板在 **断开连接** 下方提供 **添加 custom tools**、**移除 tools** 和 **初始化 tools 列表**。添加 custom tools 提供候选 SuiteApps 多选、手动输入、全部 tools 和 `/all` 可用工具预览；候选来源包括内置标准工具、当前项目历史和本机历史。预览按自定义工具与标准工具分组，只读查看；用户可从预览顶部切换为全部 tools。新添加的 SuiteApp 会在目标检查成功后记入项目共享 `knownSuiteApps` 和本机候选历史。每次更新后，请在 Agent 客户端刷新或重连 MCP 以重新发现工具。
 
 ## 安装 VSIX
 
@@ -54,7 +54,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 2. 在模板中编辑以下人工配置：
    - 将 `YOUR_NETSUITE_ACCOUNT_ID` 同时替换为 `environments` 的键和其中的 `accountId` 值；两处必须完全一致。
    - 将 `environmentType` 设为 `sandbox` 或 `production`。
-   - 填写 Public Client Integration 的 `clientId`。`toolsMode` 默认是 `suiteapps`，顶层 `SuiteApps` 默认是 `["com.netsuite.mcpstandardtools"]`；通常通过状态栏菜单管理这两个字段。不要手工编辑 `id`、`status`、端口、`allocatedPorts` 或 `workspaceId`；这些是扩展维护的派生状态。打开配置命令会显示由该工作区持久化端口派生的 Redirect URI。
+   - 填写 Public Client Integration 的 `clientId`。`toolsMode` 默认是 `suiteapps`，顶层 `SuiteApps` 默认是 `["com.netsuite.mcpstandardtools"]`；扩展以 `knownSuiteApps` 保存当前项目已用过的候选，通常通过状态栏菜单管理工具。`netsuiteMcp.knownSuiteApps` 是本机用户级历史，仅用于候选合并，不会写回当前项目。不要手工编辑 `id`、`status`、端口、`allocatedPorts` 或 `workspaceId`；这些是扩展维护的派生状态。打开配置命令会显示由该工作区持久化端口派生的 Redirect URI。
 3. 在 NetSuite 创建专用 Integration，并配置：
    - 勾选 **Public Client** 与 **Authorization Code Grant**；
    - 将"打开连接配置"操作显示的 Redirect URI 原样填入 Redirect URI；

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildNetSuiteEndpoints, inferEnvironmentType, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput } from "../net/endpoints";
+import { buildNetSuiteEndpoints, inferEnvironmentType, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput, parseSuiteAppList } from "../net/endpoints";
 
 describe("NetSuite endpoint construction", () => {
   it("normalizes sandbox account ids without accepting a custom host", () => {
@@ -31,6 +31,12 @@ describe("NetSuite endpoint construction", () => {
     ]);
     expect(buildNetSuiteEndpoints("9832121", { toolsMode: "suiteapps", suiteApps: ["com.a.one", "com.b.two"] }).mcpTargets).toHaveLength(2);
     expect(buildNetSuiteEndpoints("9832121", { toolsMode: "suiteapps", suiteApps: [] }).mcpTargets).toEqual([]);
+  });
+
+  it("normalizes SuiteApp ID arrays for picker selections", () => {
+    expect(parseSuiteAppList([" COM.Acme.Tools ", "com.acme.tools", "com.other.app"])).toEqual(["com.acme.tools", "com.other.app"]);
+    expect(() => parseSuiteAppList([])).toThrow("applicationId");
+    expect(() => parseSuiteAppList(["com.safe.tools", "../escape"])).toThrow("applicationId");
   });
 
   it.each(["https://host/path", "com.foo../bar", "../escape", "single", "com.foo?x=1", "com.foo#x"])("rejects unsafe SuiteApp id %s", (id) => {

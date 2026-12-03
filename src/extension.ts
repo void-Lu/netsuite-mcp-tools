@@ -4,6 +4,7 @@ import { McpConfigWriter } from "./config/mcp-config-writer";
 import { OAuthClient, tokenSecretKey, TokenSecretStore } from "./net/oauth-client";
 import { HealthCheckService } from "./services/health-check";
 import { VsCodeAllocatedPortRegistry } from "./services/vscode-allocated-port-registry";
+import { VsCodeSuiteAppHistoryRegistry } from "./services/vscode-suiteapp-history-registry";
 import { PortManager } from "./services/port-manager";
 import { ProfileManager } from "./services/profile-manager";
 import { RedactedLogger } from "./services/redacted-logger";
@@ -30,7 +31,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     logger
   );
   const configWriter = new McpConfigWriter(workspaceRoot);
-  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter);
+  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry());
   profileManagerRef.current = manager;
   activeManager = manager;
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);

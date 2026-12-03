@@ -5,6 +5,7 @@ import { parseJsonRpcPayload } from "../util/mcp-jsonrpc";
 import { redactIdentifier } from "../util/redaction";
 
 const PROTOCOL_VERSION = "2025-06-18";
+const MAX_TOOLS_LIST_PAGES = 20;
 
 type HealthCheckPhase = "token" | "initialize" | "notifications/initialized" | "tools/list";
 
@@ -23,6 +24,12 @@ export interface HealthCheckLogger {
   error(event: string, fields?: Record<string, unknown>): Promise<void>;
 }
 
+export interface DiscoveredMcpTool {
+  name: string;
+  description?: string;
+  category: "standard" | "custom";
+}
+
 const HEALTH_CHECK_PHASES = {
   token: { phase: "token", mcpMethod: null },
   initialize: { phase: "initialize", mcpMethod: "initialize" },
@@ -38,10 +45,7 @@ export class HealthCheckService {
   ) {}
 
   public async verify(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<HealthCheckResult> {
-    const token = await this.runPhase(profile, HEALTH_CHECK_PHASES.token, async () => {
-      const result = await this.oauthClient.getAccessTokenWithMetadata(profile, endpoints);
-      return { value: result.accessToken, httpStatus: result.httpStatus };
-    });
+    const token = await this.getAccessToken(profile, endpoints);
     const targets = endpoints.mcpTargets;
     if (targets.length === 0) {
       return { accountId: endpoints.accountId, profileId: profile.id, initialized: true, listedTools: true, toolCount: 0, targetResults: [] };
@@ -77,10 +81,7 @@ export class HealthCheckService {
   }
 
   public async verifyTargets(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, targets: readonly McpUpstreamTarget[]): Promise<HealthCheckTargetResult[]> {
-    const token = await this.runPhase(profile, HEALTH_CHECK_PHASES.token, async () => {
-      const result = await this.oauthClient.getAccessTokenWithMetadata(profile, endpoints);
-      return { value: result.accessToken, httpStatus: result.httpStatus };
-    });
+    const token = await this.getAccessToken(profile, endpoints);
     const results: HealthCheckTargetResult[] = [];
     for (const target of targets) {
       try {
@@ -99,7 +100,27 @@ export class HealthCheckService {
     return results;
   }
 
-  private async verifyTarget(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, target: McpUpstreamTarget, token: string): Promise<{ toolNames: string[] }> {
+  public async listTargetTools(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, target: McpUpstreamTarget): Promise<DiscoveredMcpTool[]> {
+    const token = await this.getAccessToken(profile, endpoints);
+    const { tools } = await this.verifyTarget(profile, endpoints, target, token);
+    return tools.map(({ name, description }) => {
+      const summary = description?.replace(/\s+/g, " ").trim();
+      return {
+        name,
+        ...(summary ? { description: summary.slice(0, 160) + (summary.length > 160 ? "…" : "") } : {}),
+        category: name.startsWith("ns_") ? "standard" as const : "custom" as const
+      };
+    });
+  }
+
+  private async getAccessToken(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<string> {
+    return this.runPhase(profile, HEALTH_CHECK_PHASES.token, async () => {
+      const result = await this.oauthClient.getAccessTokenWithMetadata(profile, endpoints);
+      return { value: result.accessToken, httpStatus: result.httpStatus };
+    });
+  }
+
+  private async verifyTarget(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, target: McpUpstreamTarget, token: string): Promise<{ toolNames: string[]; tools: Array<{ name: string; description?: string }> }> {
     const initialization = await this.runPhase(profile, HEALTH_CHECK_PHASES.initialize, async () => {
       const response = await this.call(profile.id, target.url, token, {
         jsonrpc: "2.0",
@@ -123,17 +144,31 @@ export class HealthCheckService {
       return { value: undefined, httpStatus: response.status };
     }, target.id);
     const tools = await this.runPhase(profile, HEALTH_CHECK_PHASES.toolsList, async () => {
-      const response = await this.call(profile.id, target.url, token, {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/list",
-        params: {}
-      }, sessionId);
-      const payload = readTools(await response.text());
-      if (payload.error) throw new NetSuiteMcpError("mcp-health-rejected", `${target.kind === "all" ? "全部 tools" : `SuiteApp ${target.id}`} 返回了 JSON-RPC 错误。`, undefined, response.status);
-      return { value: payload.toolNames, httpStatus: response.status };
+      const tools: Array<{ name: string; description?: string }> = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      let httpStatus: number | null = null;
+      for (let page = 0; page < MAX_TOOLS_LIST_PAGES; page += 1) {
+        const response = await this.call(profile.id, target.url, token, {
+          jsonrpc: "2.0",
+          id: 2 + page,
+          method: "tools/list",
+          params: cursor === undefined ? {} : { cursor }
+        }, sessionId);
+        httpStatus = response.status;
+        const payload = readTools(await response.text());
+        if (payload.error) throw new NetSuiteMcpError("mcp-health-rejected", `${target.kind === "all" ? "全部 tools" : `SuiteApp ${target.id}`} 返回了 JSON-RPC 错误。`, undefined, response.status);
+        tools.push(...payload.tools);
+        if (payload.nextCursor === undefined) break;
+        if (seenCursors.has(payload.nextCursor) || page === MAX_TOOLS_LIST_PAGES - 1) {
+          throw new NetSuiteMcpError("mcp-health-pagination-limit", "NetSuite MCP 工具列表分页超过安全限制。", undefined, response.status);
+        }
+        seenCursors.add(payload.nextCursor);
+        cursor = payload.nextCursor;
+      }
+      return { value: tools, httpStatus };
     }, target.id);
-    return { toolNames: tools };
+    return { toolNames: tools.map(({ name }) => name), tools };
   }
 
   private async call(profileId: string, url: string, token: string, body: Record<string, unknown>, sessionId?: string | null): Promise<Response> {
@@ -205,13 +240,16 @@ export class HealthCheckService {
   }
 }
 
-function readTools(body: string): { toolNames: string[]; error: boolean } {
+function readTools(body: string): { tools: Array<{ name: string; description?: string }>; nextCursor?: string; error: boolean } {
   const parsed = parseJsonRpcPayload(body);
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { toolNames: [], error: true };
-  const result = (parsed as { result?: { tools?: unknown[] } }).result;
-  if (!Array.isArray(result?.tools)) return { toolNames: [], error: true };
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return { tools: [], error: true };
+  const result = (parsed as { result?: { tools?: unknown[]; nextCursor?: unknown } }).result;
+  if (!Array.isArray(result?.tools)) return { tools: [], error: true };
   return {
-    toolNames: result.tools.flatMap((tool) => tool !== null && typeof tool === "object" && "name" in tool && typeof tool.name === "string" ? [tool.name] : []),
+    tools: result.tools.flatMap((tool) => tool !== null && typeof tool === "object" && "name" in tool && typeof tool.name === "string"
+      ? [{ name: tool.name, ...("description" in tool && typeof tool.description === "string" ? { description: tool.description } : {}) }]
+      : []),
+    ...(typeof result.nextCursor === "string" && result.nextCursor ? { nextCursor: result.nextCursor } : {}),
     error: Object.prototype.hasOwnProperty.call(parsed, "error")
   };
 }

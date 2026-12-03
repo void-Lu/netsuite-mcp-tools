@@ -13,11 +13,15 @@ export function normalizeSuiteAppId(value: string): string {
 }
 
 export function parseSuiteAppInput(raw: string): string[] {
-  const ids = raw.split(/[,，]/).map((value) => value.trim()).filter(Boolean).map(normalizeSuiteAppId);
-  if (ids.length === 0) {
+  return parseSuiteAppList(raw.split(/[,，]/));
+}
+
+export function parseSuiteAppList(ids: readonly string[]): string[] {
+  const normalized = ids.map((value) => value.trim()).filter(Boolean).map(normalizeSuiteAppId);
+  if (normalized.length === 0) {
     throw new NetSuiteMcpError("invalid-suiteapp-id", "请输入至少一个有效的 applicationId（例如 com.xxx.yyy）。");
   }
-  return [...new Set(ids)];
+  return [...new Set(normalized)];
 }
 
 export function buildMcpTargets(host: string, toolsConfig: ToolsConfig = { toolsMode: "suiteapps", suiteApps: [DEFAULT_SUITEAPP_ID] }): McpUpstreamTarget[] {

@@ -274,4 +274,93 @@ describe("HealthCheckService phase logging", () => {
       }
     ]);
   });
+
+  it("lists all tools pages from JSON and SSE and returns safe categorized summaries", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(request);
+      if (request.method === "initialize") return new Response("{}", { status: 200, headers: { "mcp-session-id": "session-secret" } });
+      if (request.method === "notifications/initialized") return new Response("{}", { status: 202 });
+      if ((request.params as { cursor?: string }).cursor === undefined) {
+        return new Response(JSON.stringify({ result: { tools: [{ name: "ns_record", description: "standard\nsummary" }], nextCursor: "private-cursor" } }), { status: 200 });
+      }
+      return new Response(`data: ${JSON.stringify({ result: { tools: [
+        { name: "acp_custom", description: "x".repeat(170) },
+        { name: "blank_description", description: " \n " }
+      ] } })}\n\n`, { status: 202 });
+    });
+    const records: LogRecord[] = [];
+    const service = new HealthCheckService(createOAuthClient(), fetchImplementation, createLogger(records));
+
+    await expect(service.listTargetTools(profile, endpoints, endpoints.mcpTargets[0])).resolves.toEqual([
+      { name: "ns_record", description: "standard summary", category: "standard" },
+      { name: "acp_custom", description: `${"x".repeat(160)}…`, category: "custom" },
+      { name: "blank_description", category: "custom" }
+    ]);
+    expect(requests.filter(({ method }) => method === "tools/list").map(({ id, params }) => [id, params])).toEqual([
+      [2, {}], [3, { cursor: "private-cursor" }]
+    ]);
+    expect(records.map(({ event, fields }) => [event, fields.phase, fields.mcpMethod, fields.httpStatus])).toEqual([
+      ["health_check_phase_started", "token", null, null],
+      ["health_check_phase_succeeded", "token", null, 200],
+      ["health_check_phase_started", "initialize", "initialize", null],
+      ["health_check_phase_succeeded", "initialize", "initialize", 200],
+      ["health_check_phase_started", "notifications/initialized", "notifications/initialized", null],
+      ["health_check_phase_succeeded", "notifications/initialized", "notifications/initialized", 202],
+      ["health_check_phase_started", "tools/list", "tools/list", null],
+      ["health_check_phase_succeeded", "tools/list", "tools/list", 202]
+    ]);
+    const logText = JSON.stringify(records);
+    for (const secret of ["ns_record", "standard summary", "acp_custom", "private-cursor", "access-token-must-not-appear-in-logs", "session-secret", "client-id-must-not-appear-in-logs"]) {
+      expect(logText).not.toContain(secret);
+    }
+  });
+
+  it("guards repeated cursors and invalidates a token on a later-page 401 without replay", async () => {
+    const loggerRecords: LogRecord[] = [];
+    const repeated = new HealthCheckService(createOAuthClient(), vi.fn<typeof fetch>(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { method: string };
+      return request.method === "tools/list"
+        ? new Response(JSON.stringify({ result: { tools: [], nextCursor: "same-cursor" } }), { status: 200 })
+        : new Response("{}", { status: 200, headers: { "mcp-session-id": "session" } });
+    }), createLogger(loggerRecords));
+    await expect(repeated.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).rejects.toMatchObject({ code: "mcp-health-pagination-limit" });
+    expect(loggerRecords.at(-1)).toMatchObject({ event: "health_check_phase_failed", fields: { phase: "tools/list" } });
+    expect(JSON.stringify(loggerRecords)).not.toContain("same-cursor");
+
+    const invalidateAccessToken = vi.fn(async () => undefined);
+    const oauthClient = { getAccessTokenWithMetadata: vi.fn(async () => ({ accessToken: "token", httpStatus: 200 })), invalidateAccessToken } as unknown as OAuthClient;
+    let page = 0;
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { method: string };
+      if (request.method === "tools/list") {
+        page += 1;
+        return page === 1
+          ? new Response(JSON.stringify({ result: { tools: [], nextCursor: "next" } }), { status: 200 })
+          : new Response("unauthorized", { status: 401 });
+      }
+      return new Response("{}", { status: 200, headers: { "mcp-session-id": "session" } });
+    });
+    const unauthorized = new HealthCheckService(oauthClient, fetchImplementation);
+    await expect(unauthorized.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).rejects.toMatchObject({ httpStatus: 401 });
+    expect(fetchImplementation).toHaveBeenCalledTimes(4);
+    expect(invalidateAccessToken).toHaveBeenCalledOnce();
+  });
+
+  it("stops after the twentieth tools/list page", async () => {
+    let page = 0;
+    const fetchImplementation = vi.fn<typeof fetch>(async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as { method: string };
+      if (request.method === "tools/list") {
+        page += 1;
+        return new Response(JSON.stringify({ result: { tools: [], nextCursor: `cursor-${page}` } }), { status: 200 });
+      }
+      return new Response("{}", { status: 200, headers: { "mcp-session-id": "session" } });
+    });
+    const service = new HealthCheckService(createOAuthClient(), fetchImplementation);
+    await expect(service.verifyTargets(profile, endpoints, [endpoints.mcpTargets[0]])).rejects.toMatchObject({ code: "mcp-health-pagination-limit" });
+    expect(page).toBe(20);
+    expect(fetchImplementation).toHaveBeenCalledTimes(22);
+  });
 });

@@ -50,6 +50,7 @@ export interface EnvironmentState {
   allocatedPorts: number[];
   toolsMode: ToolsMode;
   SuiteApps: string[];
+  knownSuiteApps: string[];
   environments: Record<string, NetSuiteEnvironment>;
 }
 

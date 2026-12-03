@@ -1,9 +1,10 @@
 import { ConnectionProfile, EnvironmentType, HealthCheckResult, NetSuiteEnvironment, NetSuiteMcpError, ToolsConfig } from "../domain/types";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
-import { buildNetSuiteEndpoints, DEFAULT_SUITEAPP_ID, normalizeAccountId, parseSuiteAppInput } from "../net/endpoints";
+import { buildNetSuiteEndpoints, DEFAULT_SUITEAPP_ID, normalizeAccountId, parseSuiteAppInput, parseSuiteAppList } from "../net/endpoints";
 import { AuthorizationBrowserOpener, OAuthClient } from "../net/oauth-client";
-import { HealthCheckService } from "./health-check";
+import { DiscoveredMcpTool, HealthCheckService } from "./health-check";
+import { SuiteAppHistoryRegistry, noOpSuiteAppHistoryRegistry } from "./suiteapp-history-registry";
 import { listenerPortOccupied, PortManager } from "./port-manager";
 import { McpProxy, ProxyRoute } from "../transport/mcp-proxy";
 
@@ -18,6 +19,28 @@ export interface ProfileVerificationResult extends ProfileSummary {
   health: HealthCheckResult;
 }
 
+export type SuiteAppCandidateSource = "preset" | "workspace" | "machine";
+
+export interface SuiteAppCandidate {
+  id: string;
+  isDefault: boolean;
+  sources: SuiteAppCandidateSource[];
+  inSuiteApps: boolean;
+}
+
+export interface SuiteAppCandidateList {
+  toolsMode: "all" | "suiteapps";
+  candidates: SuiteAppCandidate[];
+}
+
+export interface AllToolsPreviewResult {
+  accountId: string;
+  totalCount: number;
+  currentToolsMode: "all" | "suiteapps";
+  customTools: DiscoveredMcpTool[];
+  standardTools: DiscoveredMcpTool[];
+}
+
 /** Coordinates persisted non-secret profile metadata with the in-memory OAuth session. */
 export class ProfileManager {
   public constructor(
@@ -26,7 +49,8 @@ export class ProfileManager {
     private readonly healthCheck: HealthCheckService,
     private readonly portManager: PortManager,
     private readonly proxy: McpProxy,
-    private readonly configWriter?: McpConfigWriter
+    private readonly configWriter?: McpConfigWriter,
+    private readonly suiteAppHistoryRegistry: SuiteAppHistoryRegistry = noOpSuiteAppHistoryRegistry
   ) {}
 
   public async initialize(): Promise<void> {
@@ -130,6 +154,45 @@ export class ProfileManager {
     return this.store.getToolsConfig();
   }
 
+  public async listSuiteAppCandidates(): Promise<SuiteAppCandidateList> {
+    const [state, local] = await Promise.all([
+      this.store.reload(),
+      this.suiteAppHistoryRegistry.getKnownSuiteApps()
+    ]);
+    const candidates = new Map<string, SuiteAppCandidate>();
+    const add = (id: string, source: SuiteAppCandidateSource): void => {
+      const candidate = candidates.get(id) ?? { id, isDefault: id === DEFAULT_SUITEAPP_ID, sources: [], inSuiteApps: state.SuiteApps.includes(id) };
+      if (!candidate.sources.includes(source)) candidate.sources.push(source);
+      candidates.set(id, candidate);
+    };
+    add(DEFAULT_SUITEAPP_ID, "preset");
+    for (const id of state.SuiteApps) if (id !== DEFAULT_SUITEAPP_ID) add(id, "workspace");
+    for (const id of state.knownSuiteApps) if (id !== DEFAULT_SUITEAPP_ID) add(id, "workspace");
+    for (const id of local) if (id !== DEFAULT_SUITEAPP_ID) add(id, "machine");
+    return { toolsMode: state.toolsMode, candidates: [...candidates.values()] };
+  }
+
+  public async previewAllTools(profileId: string): Promise<AllToolsPreviewResult> {
+    const found = await this.requireActiveProfile(profileId);
+    const config = await this.store.getToolsConfig();
+    const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { ...config, toolsMode: "all" });
+    const target = endpoints.mcpTargets[0];
+    const discovered = target ? await this.healthCheck.listTargetTools(found.profile, endpoints, target) : [];
+    const seen = new Set<string>();
+    const tools = discovered.filter((tool) => {
+      if (seen.has(tool.name)) return false;
+      seen.add(tool.name);
+      return true;
+    });
+    return {
+      accountId: found.environment.accountId,
+      totalCount: tools.length,
+      currentToolsMode: config.toolsMode,
+      customTools: tools.filter((tool) => tool.category === "custom"),
+      standardTools: tools.filter((tool) => tool.category === "standard")
+    };
+  }
+
   public async switchToAllTools(profileId: string): Promise<{ config: ToolsConfig; toolCount: number }> {
     const found = await this.requireActiveProfile(profileId);
     const current = await this.store.getToolsConfig();
@@ -140,9 +203,9 @@ export class ProfileManager {
     return { config, toolCount: checked?.toolCount ?? 0 };
   }
 
-  public async addSuiteApps(profileId: string, rawInput: string): Promise<{ config: ToolsConfig; added: string[]; toolCount: number; duplicateToolNames: string[] }> {
+  public async addSuiteApps(profileId: string, input: string | readonly string[]): Promise<{ config: ToolsConfig; added: string[]; toolCount: number; duplicateToolNames: string[] }> {
     const found = await this.requireActiveProfile(profileId);
-    const parsed = parseSuiteAppInput(rawInput);
+    const parsed = typeof input === "string" ? parseSuiteAppInput(input) : parseSuiteAppList(input);
     const current = await this.store.getToolsConfig();
     const combined = [...new Set([...current.suiteApps, ...parsed])];
     const newIds = parsed.filter((id) => !current.suiteApps.includes(id));
@@ -153,6 +216,7 @@ export class ProfileManager {
     const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { toolsMode: "suiteapps", suiteApps: verificationIds });
     const checked = await this.healthCheck.verifyTargets(found.profile, endpoints, [...endpoints.mcpTargets]);
     const { config, added } = await this.store.addSuiteApps(parsed);
+    await this.rememberSuiteApps(parsed);
     this.proxy.invalidateToolsConfig(profileId);
     let observed = checked;
     if (current.toolsMode === "suiteapps") {
@@ -180,17 +244,30 @@ export class ProfileManager {
   public async removeSuiteApps(profileId: string, ids: readonly string[]): Promise<{ config: ToolsConfig; removed: string[] }> {
     await this.requireActiveProfile(profileId);
     const result = await this.store.removeSuiteApps(ids);
+    await this.rememberSuiteApps(result.removed);
     this.proxy.invalidateToolsConfig(profileId);
     return result;
   }
 
   public async resetToolsConfig(profileId: string): Promise<{ config: ToolsConfig; toolCount: number }> {
     const found = await this.requireActiveProfile(profileId);
+    const previous = (await this.store.getToolsConfig()).suiteApps;
     const endpoints = buildNetSuiteEndpoints(found.environment.accountId, { toolsMode: "suiteapps", suiteApps: [DEFAULT_SUITEAPP_ID] });
     const [checked] = await this.healthCheck.verifyTargets(found.profile, endpoints, [...endpoints.mcpTargets]);
     const config = await this.store.resetToolsConfig();
+    await this.rememberSuiteApps(previous);
     this.proxy.invalidateToolsConfig(profileId);
     return { config, toolCount: checked?.toolCount ?? 0 };
+  }
+
+  private async rememberSuiteApps(ids: readonly string[]): Promise<void> {
+    const known = ids.filter((id) => id !== DEFAULT_SUITEAPP_ID);
+    if (known.length === 0) return;
+    try {
+      await this.suiteAppHistoryRegistry.addSuiteApps(known);
+    } catch {
+      // Machine-level history is best effort; workspace configuration is already saved.
+    }
   }
 
   /** profile 是否在当前会话中持有内存 token。用于状态栏区分"磁盘 verified"与"运行时可用"。 */

@@ -47,10 +47,12 @@ describe("workspace port and OAuth-session isolation", () => {
     const created = await verifiedProfile(store);
     const original = await readFile(store.paths.environmentFile, "utf8");
     const healthCheck = { verifyTargets: vi.fn(async () => { throw new Error("unavailable"); }) } as unknown as HealthCheckService;
-    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), fakeProxy() as unknown as McpProxy);
+    const history = { getKnownSuiteApps: vi.fn(async () => []), addSuiteApps: vi.fn(async () => undefined) };
+    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, history);
 
     await expect(manager.addSuiteApps(created.profile.id, "com.acme.tools")).rejects.toThrow("unavailable");
     expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+    expect(history.addSuiteApps).not.toHaveBeenCalled();
   });
 
   it("checks only newly added SuiteApps, reports duplicates, and removes without probing", async () => {
@@ -77,20 +79,101 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
   });
 
+  it("merges candidate history in order and never writes machine history into environment.json", async () => {
+    const store = new EnvironmentStore(await workspace("suiteapp-history-isolation"));
+    const created = await verifiedProfile(store);
+    await store.addSuiteApps(["com.project.used"]);
+    const historyWrites: string[][] = [];
+    const history = {
+      getKnownSuiteApps: vi.fn(async () => ["com.machine.other", "com.project.used"]),
+      addSuiteApps: vi.fn(async (ids: readonly string[]) => { historyWrites.push([...ids]); })
+    };
+    const healthCheck = { verifyTargets: vi.fn(async () => [{ targetId: "com.new.tools", ok: true, toolCount: 1, toolNames: ["new"] }]) } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, history);
+
+    const reload = vi.spyOn(store, "reload");
+    const candidates = await manager.listSuiteAppCandidates();
+    expect(reload).toHaveBeenCalledOnce();
+    expect(candidates.toolsMode).toBe("suiteapps");
+    expect(candidates.candidates.map(({ id }) => id)).toEqual(["com.netsuite.mcpstandardtools", "com.project.used", "com.machine.other"]);
+    expect(candidates.candidates[0]).toMatchObject({ id: "com.netsuite.mcpstandardtools", isDefault: true, inSuiteApps: true, sources: ["preset"] });
+    expect(candidates.candidates[2]).toMatchObject({ isDefault: false, sources: ["machine"] });
+    await store.setToolsModeAll();
+    const allCandidates = await manager.listSuiteAppCandidates();
+    expect(allCandidates.toolsMode).toBe("all");
+    expect(allCandidates.candidates[0]).toMatchObject({ id: "com.netsuite.mcpstandardtools", isDefault: true, sources: ["preset"] });
+    expect(await store.getKnownSuiteApps()).toEqual(["com.project.used"]);
+
+    await manager.addSuiteApps(created.profile.id, ["com.new.tools"]);
+    expect(historyWrites).toEqual([["com.new.tools"]]);
+    expect(await store.getKnownSuiteApps()).toEqual(["com.project.used", "com.new.tools"]);
+  });
+
+  it("previews all tools without persisting or invalidating routes", async () => {
+    const store = new EnvironmentStore(await workspace("all-preview"));
+    const created = await verifiedProfile(store);
+    const before = await readFile(store.paths.environmentFile, "utf8");
+    const proxy = fakeProxy();
+    const healthCheck = {
+      listTargetTools: vi.fn(async () => [
+        { name: "ns_record", category: "standard" as const },
+        { name: "custom_tool", description: "first description", category: "custom" as const },
+        { name: "custom_tool", category: "custom" as const }
+      ])
+    } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), proxy as unknown as McpProxy);
+
+    await expect(manager.previewAllTools(created.profile.id)).resolves.toEqual({
+      currentToolsMode: "suiteapps",
+      customTools: [{ name: "custom_tool", description: "first description", category: "custom" }],
+      standardTools: [{ name: "ns_record", category: "standard" }],
+      accountId: "9832121-sb1",
+      totalCount: 2
+    });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(before);
+    expect(proxy.invalidateToolsConfig).not.toHaveBeenCalled();
+  });
+
+  it("keeps environment changes when best-effort machine history writes fail", async () => {
+    const store = new EnvironmentStore(await workspace("suiteapp-history-best-effort"));
+    const created = await verifiedProfile(store);
+    await store.addSuiteApps(["com.old.tools"]);
+    const history = { getKnownSuiteApps: vi.fn(async () => []), addSuiteApps: vi.fn(async () => { throw new Error("settings unavailable"); }) };
+    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, history);
+
+    await expect(manager.removeSuiteApps(created.profile.id, ["com.old.tools"])).resolves.toMatchObject({ removed: ["com.old.tools"] });
+    expect(await store.getKnownSuiteApps()).toEqual(["com.old.tools"]);
+    expect(history.addSuiteApps).toHaveBeenCalledWith(["com.old.tools"]);
+  });
+
   it("resets all tools mode to the standard SuiteApp after a successful probe", async () => {
     const store = new EnvironmentStore(await workspace("custom-tools-reset"));
     const created = await verifiedProfile(store);
+    await store.addSuiteApps(["com.old.tools"]);
     await store.setToolsModeAll();
     const healthCheck = {
       verifyTargets: vi.fn(async () => [{ targetId: "com.netsuite.mcpstandardtools", ok: true, toolCount: 3 }])
     } as unknown as HealthCheckService;
     const proxy = fakeProxy();
-    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), proxy as unknown as McpProxy);
+    const history = { getKnownSuiteApps: vi.fn(async () => []), addSuiteApps: vi.fn(async () => undefined) };
+    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), proxy as unknown as McpProxy, undefined, history);
 
     const result = await manager.resetToolsConfig(created.profile.id);
     expect(result.config).toEqual({ toolsMode: "suiteapps", suiteApps: ["com.netsuite.mcpstandardtools"] });
+    expect(history.addSuiteApps).toHaveBeenCalledWith(["com.old.tools"]);
     expect(healthCheck.verifyTargets).toHaveBeenCalledOnce();
     expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
+  });
+
+  it("does not save the default SuiteApp in machine history when resetting", async () => {
+    const store = new EnvironmentStore(await workspace("custom-tools-reset-default-only"));
+    const created = await verifiedProfile(store);
+    await store.setToolsModeAll();
+    const history = { getKnownSuiteApps: vi.fn(async () => []), addSuiteApps: vi.fn(async () => undefined) };
+    const healthCheck = { verifyTargets: vi.fn(async () => [{ targetId: "all", ok: true, toolCount: 1 }]) } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, fakeOAuth(), healthCheck, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, history);
+    await manager.resetToolsConfig(created.profile.id);
+    expect(history.addSuiteApps).not.toHaveBeenCalled();
   });
 
   it("allocates different ports to concurrently listening workspaces", async () => {

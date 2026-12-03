@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
-import { AgentTarget, NetSuiteMcpError } from "../domain/types";
+import { AgentTarget, EnvironmentType, NetSuiteMcpError } from "../domain/types";
 import { ProfileManager, ProfileSummary } from "../services/profile-manager";
 
 export type BarState =
@@ -19,6 +19,10 @@ interface ActionItem extends vscode.QuickPickItem {
 
 interface AgentPickItem extends vscode.QuickPickItem {
   target: AgentTarget;
+}
+
+interface EnvironmentTypePickItem extends vscode.QuickPickItem {
+  environmentType: EnvironmentType;
 }
 
 export function registerCommands(
@@ -83,6 +87,7 @@ async function showActionMenu(
     case "unconfigured": {
       const hasTestableProfile = state.profiles.some(({ profile }) => profile.clientId?.trim());
       items.push({ label: "打开连接配置", action: () => configureProfile(manager, store) });
+      items.push({ label: "增加环境连接配置", action: () => addEnvironmentConfig(manager, store) });
       if (hasTestableProfile) {
         items.push({ label: "启动连接", action: () => startConnection(manager, refreshStatus) });
       } else {
@@ -102,6 +107,7 @@ async function showActionMenu(
       items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, store, configWriter) });
       items.push({ label: "断开连接", action: () => disconnect(manager, refreshStatus) });
       items.push({ label: "打开 environment.json", action: () => openEnvironmentFile(store) });
+      items.push({ label: "增加环境连接配置", action: () => addEnvironmentConfig(manager, store) });
       items.push({ label: "清理 MCP 配置", action: () => cleanMcpConfig(configWriter) });
       break;
     }
@@ -136,6 +142,31 @@ async function configureProfile(manager: ProfileManager, store: EnvironmentStore
 async function openEnvironmentFile(store: EnvironmentStore): Promise<void> {
   const document = await vscode.workspace.openTextDocument(vscode.Uri.file(store.paths.environmentFile));
   await vscode.window.showTextDocument(document, { preview: false });
+}
+
+async function addEnvironmentConfig(manager: ProfileManager, store: EnvironmentStore): Promise<void> {
+  const items: EnvironmentTypePickItem[] = [
+    { label: "沙盒（sandbox）", environmentType: "sandbox" },
+    { label: "生产（production）", environmentType: "production" }
+  ];
+  const selected = await vscode.window.showQuickPick(items, { title: "增加环境连接配置" });
+  if (!selected) {
+    return;
+  }
+
+  const result = await store.addEnvironmentTemplate(selected.environmentType);
+  if (result.status === "skipped") {
+    await openEnvironmentFile(store);
+    await vscode.window.showInformationMessage("已存在 production 环境配置，本次未新增。");
+    return;
+  }
+
+  const redirectUri = await manager.prepareAuthorizationCallback();
+  await openEnvironmentFile(store);
+  const productionNote = selected.environmentType === "production" ? "启动连接前仍会再次确认生产环境。" : "";
+  await vscode.window.showInformationMessage(
+    `已新增 ${selected.environmentType} 环境草稿：${result.accountId}。请同时替换 environments 下的键名与 accountId，并填写 Public Client ID。Redirect URI：${redirectUri}。${productionNote}`
+  );
 }
 
 async function startConnection(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {

@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import {
   ConnectionProfile,
-  ENVIRONMENT_SCHEMA_VERSION,
   EnvironmentState,
   EnvironmentType,
   NetSuiteEnvironment,
@@ -14,8 +13,10 @@ import { atomicWriteFile, ensureDirectory, readTextIfExists, stableHash } from "
 const LOCAL_GITIGNORE_RULES = ["/.netsuite-mcp/logs/", "/.vscode/mcp.json", "/.mcp.json"];
 const LEGACY_GITIGNORE_RULES = ["/.netsuite-mcp/"];
 const TEMPLATE_ACCOUNT_ID = "YOUR_NETSUITE_ACCOUNT_ID";
-const TOP_LEVEL_FIELDS = ["schemaVersion", "workspaceId", "listener", "allocatedPorts", "environments"] as const;
-const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["schemaVersion", "workspaceId", "listener", "environments"] as const;
+const PRODUCTION_FALLBACK_ACCOUNT_ID = "YOUR_PRODUCTION_ACCOUNT_ID";
+const TOP_LEVEL_FIELDS = ["workspaceId", "listener", "allocatedPorts", "environments"] as const;
+const LEGACY_TOP_LEVEL_FIELDS = ["schemaVersion", ...TOP_LEVEL_FIELDS] as const;
+const PRE_ALLOCATION_TOP_LEVEL_FIELDS = ["workspaceId", "listener", "environments"] as const;
 const LISTENER_FIELDS = ["host", "port"] as const;
 const ENVIRONMENT_FIELDS = ["accountId", "environmentType", "profiles"] as const;
 const PROFILE_FIELDS = ["id", "status", "clientId", "createdAt", "verifiedAt"] as const;
@@ -25,6 +26,9 @@ const LEGACY_PROFILE_FIELDS = [
 ] as const;
 
 export type ConfigurationTemplateResult = "initialized" | "completed" | "unchanged";
+export type AddEnvironmentResult =
+  | { status: "initialized" | "appended"; accountId: string }
+  | { status: "skipped" };
 
 /**
  * 环境文件仅保存可审阅的 Public Client 元数据。本机 OAuth 的 state、PKCE
@@ -86,6 +90,29 @@ export class EnvironmentStore {
       return "completed";
     }
     return "unchanged";
+  }
+
+  public async addEnvironmentTemplate(environmentType: EnvironmentType): Promise<AddEnvironmentResult> {
+    const content = await readTextIfExists(this.paths.environmentFile);
+    const initialized = content === undefined || content.trim().length === 0;
+    const state = initialized ? this.createEmptyState() : parseEnvironmentState(content);
+    const environments = Object.values(state.environments);
+    if (environmentType === "production" && environments.some((environment) => environment.environmentType === "production")) {
+      this.state = state;
+      return { status: "skipped" };
+    }
+
+    const accountId = environmentType === "sandbox"
+      ? nextSandboxAccountId(state.environments)
+      : nextProductionAccountId(state.environments);
+    state.environments[accountId] = {
+      accountId,
+      environmentType,
+      profiles: [this.createTemplateProfile()]
+    };
+    this.state = state;
+    await this.save();
+    return { status: initialized ? "initialized" : "appended", accountId };
   }
 
   public async getEnvironment(accountId: string): Promise<NetSuiteEnvironment | undefined> {
@@ -209,7 +236,6 @@ export class EnvironmentStore {
 
   private createEmptyState(): EnvironmentState {
     return {
-      schemaVersion: ENVIRONMENT_SCHEMA_VERSION,
       workspaceId: stableHash(this.paths.workspaceRoot),
       listener: { host: "127.0.0.1", port: 0 },
       allocatedPorts: [],
@@ -240,16 +266,16 @@ export class EnvironmentStore {
     if (!isRecord(raw)) {
       throw invalidEnvironmentSchema();
     }
-    if (raw.schemaVersion === 1) {
+    const schemaVersion = readLegacySchemaVersion(raw);
+    if (schemaVersion === 1) {
       return { state: migrateLegacyState(raw), changed: true };
     }
-    if (raw.schemaVersion === 2) {
+    if (schemaVersion === 2) {
       return { state: migrateV2State(raw), changed: true };
     }
-    assertOnlyKnownFields(raw, TOP_LEVEL_FIELDS);
-    let changed = false;
+    assertOnlyKnownFields(raw, schemaVersion === undefined ? TOP_LEVEL_FIELDS : LEGACY_TOP_LEVEL_FIELDS);
+    let changed = schemaVersion === 3;
     const state: EnvironmentState = {
-      schemaVersion: readSchemaVersion(raw, () => { changed = true; }),
       workspaceId: readDerivedString(raw, "workspaceId", stableHash(this.paths.workspaceRoot), () => { changed = true; }),
       listener: this.completeListener(raw.listener, () => { changed = true; }),
       allocatedPorts: this.completeAllocatedPorts(raw.allocatedPorts, () => { changed = true; }),
@@ -385,17 +411,23 @@ export class EnvironmentStore {
 
 function parseEnvironmentState(content: string): EnvironmentState {
   const raw = parseEnvironmentDocument(content);
-  if (isRecord(raw) && raw.schemaVersion === 1) {
+  if (!isRecord(raw)) {
+    throw invalidEnvironmentSchema();
+  }
+  const schemaVersion = readLegacySchemaVersion(raw);
+  if (schemaVersion === 1) {
     return migrateLegacyState(raw);
   }
-  if (isRecord(raw) && raw.schemaVersion === 2) {
+  if (schemaVersion === 2) {
     return migrateV2State(raw);
   }
-  if (isEnvironmentState(raw)) {
-    return raw;
+  const current = { ...raw };
+  delete current.schemaVersion;
+  if (isEnvironmentState(current)) {
+    return current;
   }
-  if (isPreAllocationEnvironmentState(raw)) {
-    return { ...raw, allocatedPorts: [] };
+  if (isPreAllocationEnvironmentState(current)) {
+    return { ...current, allocatedPorts: [] };
   }
   throw invalidEnvironmentSchema();
 }
@@ -414,7 +446,6 @@ function migrateLegacyState(raw: Record<string, unknown>): EnvironmentState {
     throw invalidEnvironmentSchema();
   }
   return {
-    schemaVersion: ENVIRONMENT_SCHEMA_VERSION,
     workspaceId: raw.workspaceId as string,
     listener: raw.listener as EnvironmentState["listener"],
     allocatedPorts: [],
@@ -435,7 +466,7 @@ function migrateLegacyState(raw: Record<string, unknown>): EnvironmentState {
   };
 }
 
-/** 将 v2（含 read/write access 区分）迁移到 v3：每个 environment 只保留一个 profile，移除 access 字段。 */
+/** 将 v2（含 read/write access 区分）迁移到当前结构：每个 environment 只保留一个 profile，移除 access 字段。 */
 function migrateV2State(raw: Record<string, unknown>): EnvironmentState {
   if (!isV2EnvironmentState(raw)) {
     throw invalidEnvironmentSchema();
@@ -448,7 +479,6 @@ function migrateV2State(raw: Record<string, unknown>): EnvironmentState {
     environments: Record<string, NetSuiteEnvironment & { profiles: Array<ConnectionProfile & { access: string }> }>;
   };
   return {
-    schemaVersion: ENVIRONMENT_SCHEMA_VERSION,
     workspaceId: v2State.workspaceId,
     listener: v2State.listener,
     allocatedPorts: v2State.allocatedPorts,
@@ -501,15 +531,14 @@ function assertOnlyKnownFields(value: Record<string, unknown>, allowed: readonly
   }
 }
 
-function readSchemaVersion(value: Record<string, unknown>, markChanged: () => void): typeof ENVIRONMENT_SCHEMA_VERSION {
+function readLegacySchemaVersion(value: Record<string, unknown>): 1 | 2 | 3 | undefined {
   if (value.schemaVersion === undefined) {
-    markChanged();
-    return ENVIRONMENT_SCHEMA_VERSION;
+    return undefined;
   }
-  if (value.schemaVersion !== ENVIRONMENT_SCHEMA_VERSION) {
+  if (value.schemaVersion !== 1 && value.schemaVersion !== 2 && value.schemaVersion !== 3) {
     throw invalidEnvironmentSchema();
   }
-  return ENVIRONMENT_SCHEMA_VERSION;
+  return value.schemaVersion;
 }
 
 function readDerivedString(value: Record<string, unknown>, field: string, fallback: string, markChanged: () => void): string {
@@ -549,7 +578,7 @@ function readOptionalTimestamp(value: Record<string, unknown>, field: string): s
 
 function isEnvironmentState(value: unknown): value is EnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, TOP_LEVEL_FIELDS) &&
-    value.schemaVersion === ENVIRONMENT_SCHEMA_VERSION && typeof value.workspaceId === "string" &&
+    typeof value.workspaceId === "string" &&
     isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
@@ -558,20 +587,20 @@ type PreAllocationEnvironmentState = Omit<EnvironmentState, "allocatedPorts">;
 
 function isPreAllocationEnvironmentState(value: unknown): value is PreAllocationEnvironmentState {
   return isRecord(value) && hasOnlyKeys(value, PRE_ALLOCATION_TOP_LEVEL_FIELDS) &&
-    value.schemaVersion === ENVIRONMENT_SCHEMA_VERSION && typeof value.workspaceId === "string" &&
+    typeof value.workspaceId === "string" &&
     isListener(value.listener) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isEnvironment(accountId, environment));
 }
 
 /** v2 结构验证：schemaVersion === 2，profile 含 access 字段。 */
 function isV2EnvironmentState(value: Record<string, unknown>): boolean {
-  return hasOnlyKeys(value, TOP_LEVEL_FIELDS) && value.schemaVersion === 2 && typeof value.workspaceId === "string" &&
+  return hasOnlyKeys(value, LEGACY_TOP_LEVEL_FIELDS) && value.schemaVersion === 2 && typeof value.workspaceId === "string" &&
     isListener(value.listener) && isAllocatedPorts(value.allocatedPorts) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isV2Environment(accountId, environment));
 }
 
 function isLegacyEnvironmentState(value: Record<string, unknown>): boolean {
-  return hasOnlyKeys(value, TOP_LEVEL_FIELDS) && value.schemaVersion === 1 && typeof value.workspaceId === "string" &&
+  return hasOnlyKeys(value, LEGACY_TOP_LEVEL_FIELDS) && value.schemaVersion === 1 && typeof value.workspaceId === "string" &&
     isListener(value.listener) && isRecord(value.environments) &&
     Object.entries(value.environments).every(([accountId, environment]) => isLegacyEnvironment(accountId, environment));
 }
@@ -625,6 +654,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(value).every((key) => allowed.includes(key));
+}
+
+function nextSandboxAccountId(environments: Record<string, NetSuiteEnvironment>): string {
+  const keys = Object.keys(environments);
+  const maxNumber = keys.reduce((max, key) => {
+    const match = /(?:^|[-_])sb(\d+)$/i.exec(key);
+    return match ? (BigInt(match[1]) > max ? BigInt(match[1]) : max) : max;
+  }, 0n);
+  const firstProduction = keys.find((key) => !key.startsWith("YOUR_") && environments[key].environmentType === "production");
+  const firstSandbox = keys.find((key) => !key.startsWith("YOUR_") && environments[key].environmentType === "sandbox");
+  const prefix = firstProduction
+    ? environments[firstProduction].accountId
+    : firstSandbox
+      ? stripSandboxSuffix(firstSandbox)
+      : TEMPLATE_ACCOUNT_ID;
+  return `${prefix}-sb${maxNumber + 1n}`;
+}
+
+function nextProductionAccountId(environments: Record<string, NetSuiteEnvironment>): string {
+  const firstActual = Object.keys(environments).find((key) => !key.startsWith("YOUR_"));
+  const candidate = firstActual ? stripSandboxSuffix(firstActual) : TEMPLATE_ACCOUNT_ID;
+  if (environments[candidate] === undefined) {
+    return candidate;
+  }
+  if (environments[PRODUCTION_FALLBACK_ACCOUNT_ID] === undefined) {
+    return PRODUCTION_FALLBACK_ACCOUNT_ID;
+  }
+  throw new NetSuiteMcpError("environment-type-mismatch", "无法生成 production 占位账号，请先检查 environment.json 中的占位条目。");
+}
+
+function stripSandboxSuffix(accountId: string): string {
+  return accountId.replace(/[-_]sb\d+$/i, "");
 }
 
 function isValidListenerPort(value: unknown): value is number {

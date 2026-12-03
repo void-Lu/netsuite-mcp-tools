@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -46,7 +46,8 @@ describe("EnvironmentStore", () => {
     expect(profile).toMatchObject({ status: "draft", clientId: "" });
     expect(Object.keys(profile)).toEqual(["id", "status", "clientId", "createdAt"]);
     const persisted = await readFile(store.paths.environmentFile, "utf8");
-    expect(JSON.parse(persisted)).toMatchObject({ schemaVersion: 3, listener: { host: "127.0.0.1", port: 0 }, allocatedPorts: [] });
+    expect(JSON.parse(persisted)).toMatchObject({ listener: { host: "127.0.0.1", port: 0 }, allocatedPorts: [] });
+    expect(JSON.parse(persisted)).not.toHaveProperty("schemaVersion");
     expect(persisted).not.toMatch(/certificate|private.?key|access.?token|refresh.?token|client.?secret/i);
   });
 
@@ -57,6 +58,118 @@ describe("EnvironmentStore", () => {
     await writeFile(store.paths.environmentFile, " \r\n\t ");
     expect(await store.ensureConfigurationTemplate()).toBe("initialized");
     expect((await store.getState()).environments.YOUR_NETSUITE_ACCOUNT_ID.profiles).toHaveLength(1);
+  });
+
+  it("initializes a missing or blank file with the selected environment and no schemaVersion", async () => {
+    const sandboxStore = new EnvironmentStore(await createWorkspace());
+    const sandbox = await sandboxStore.addEnvironmentTemplate("sandbox");
+    expect(sandbox).toMatchObject({ status: "initialized", accountId: "YOUR_NETSUITE_ACCOUNT_ID-sb1" });
+    const sandboxState = JSON.parse(await readFile(sandboxStore.paths.environmentFile, "utf8"));
+    expect(Object.keys(sandboxState.environments)).toEqual(["YOUR_NETSUITE_ACCOUNT_ID-sb1"]);
+    expect(sandboxState.environments["YOUR_NETSUITE_ACCOUNT_ID-sb1"].profiles[0]).toMatchObject({ status: "draft", clientId: "" });
+    expect(sandboxState).not.toHaveProperty("schemaVersion");
+
+    const productionRoot = await createWorkspace();
+    const productionStore = new EnvironmentStore(productionRoot);
+    await mkdir(productionStore.paths.dataDirectory, { recursive: true });
+    await writeFile(productionStore.paths.environmentFile, " \n\t");
+    const production = await productionStore.addEnvironmentTemplate("production");
+    expect(production).toMatchObject({ status: "initialized", accountId: "YOUR_NETSUITE_ACCOUNT_ID" });
+    expect(JSON.parse(await readFile(productionStore.paths.environmentFile, "utf8")).environments.YOUR_NETSUITE_ACCOUNT_ID.environmentType).toBe("production");
+  });
+
+  it.each([
+    [["9832121-sb1"], "9832121-sb2"],
+    [["9832121-sb2"], "9832121-sb3"],
+    [["9832121_SB2"], "9832121-sb3"],
+    [["9832121-sb1", "9832121-sb3"], "9832121-sb4"]
+  ])("adds sandbox after the highest existing number: %j → %s", async (keys, expected) => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    const environments = Object.fromEntries(keys.map((accountId) => [accountId, {
+      accountId,
+      environmentType: "sandbox",
+      profiles: [{ id: `profile-${accountId}`, status: "draft", createdAt: "2026-01-01T00:00:00.000Z" }]
+    }]));
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState(environments)));
+
+    expect(await store.addEnvironmentTemplate("sandbox")).toMatchObject({ status: "appended", accountId: expected });
+    const state = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    expect(state.environments[expected].environmentType).toBe("sandbox");
+    expect(state).not.toHaveProperty("schemaVersion");
+  });
+
+  it("preserves existing state when appending and derives the sandbox prefix from production", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    const existing = {
+      accountId: "9832121",
+      environmentType: "production",
+      profiles: [{ id: "verified-profile", status: "verified", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z", verifiedAt: "2026-01-02T00:00:00.000Z" }]
+    };
+    const initial = persistedEnvironmentState({ "9832121": existing }, { listener: { host: "127.0.0.1", port: 53123 }, allocatedPorts: [54000] });
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(initial));
+
+    expect(await store.addEnvironmentTemplate("sandbox")).toMatchObject({ status: "appended", accountId: "9832121-sb1" });
+    const state = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    expect(state.workspaceId).toBe(initial.workspaceId);
+    expect(state.listener).toEqual(initial.listener);
+    expect(state.allocatedPorts).toEqual(initial.allocatedPorts);
+    expect(state.environments["9832121"]).toEqual(existing);
+  });
+
+  it("uses the production fallback when the default template key is occupied", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+
+    expect(await store.addEnvironmentTemplate("production")).toMatchObject({ status: "appended", accountId: "YOUR_PRODUCTION_ACCOUNT_ID" });
+  });
+
+  it("derives production from an existing sandbox account and refuses when both placeholders are occupied", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await store.createDraftProfile("9832121-sb1", "sandbox");
+    expect(await store.addEnvironmentTemplate("production")).toMatchObject({ status: "appended", accountId: "9832121" });
+
+    const occupiedRoot = await createWorkspace();
+    const occupiedStore = new EnvironmentStore(occupiedRoot);
+    await occupiedStore.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+    await occupiedStore.createDraftProfile("YOUR_PRODUCTION_ACCOUNT_ID", "sandbox");
+    const original = await readFile(occupiedStore.paths.environmentFile, "utf8");
+    await expect(occupiedStore.addEnvironmentTemplate("production")).rejects.toMatchObject({ code: "environment-type-mismatch" });
+    expect(await readFile(occupiedStore.paths.environmentFile, "utf8")).toBe(original);
+  });
+
+  it("skips production without writing when any production already exists", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await store.createDraftProfile("9832121", "production");
+    const original = await readFile(store.paths.environmentFile, "utf8");
+    const fixedTime = new Date("2026-01-01T00:00:00.000Z");
+    await utimes(store.paths.environmentFile, fixedTime, fixedTime);
+    const originalMtime = (await stat(store.paths.environmentFile)).mtimeMs;
+
+    expect(await store.addEnvironmentTemplate("production")).toEqual({ status: "skipped" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
+    expect((await stat(store.paths.environmentFile)).mtimeMs).toBe(originalMtime);
+  });
+
+  it("reads the latest disk contents instead of overwriting manual edits from its cache", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    await store.createDraftProfile("9832121-sb1", "sandbox");
+    await store.getState();
+    const diskState = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    diskState.environments["9832121-sb1"].profiles[0].clientId = "manual-edit";
+    await writeFile(store.paths.environmentFile, JSON.stringify(diskState));
+
+    await store.addEnvironmentTemplate("sandbox");
+    const updated = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    expect(updated.environments["9832121-sb1"].profiles[0].clientId).toBe("manual-edit");
+    expect(updated.environments["9832121-sb2"]).toBeDefined();
   });
 
   it("safely completes a partial schema while retaining a manually entered Public Client ID", async () => {
@@ -98,7 +211,8 @@ describe("EnvironmentStore", () => {
 
     expect(await store.ensureConfigurationTemplate()).toBe("completed");
     const persisted = await readFile(store.paths.environmentFile, "utf8");
-    expect(JSON.parse(persisted)).toMatchObject({ schemaVersion: 3 });
+    expect(JSON.parse(persisted)).not.toHaveProperty("schemaVersion");
+    expect(JSON.parse(persisted).allocatedPorts).toEqual([]);
     expect(JSON.parse(persisted).allocatedPorts).toEqual([]);
     expect(persisted).toContain("legacy-client");
     expect(persisted).not.toMatch(/certificate|privateKey|expiresAt|access/);
@@ -128,7 +242,7 @@ describe("EnvironmentStore", () => {
 
     expect(await store.ensureConfigurationTemplate()).toBe("completed");
     const state = await store.getState();
-    expect(state.schemaVersion).toBe(3);
+    expect(state).not.toHaveProperty("schemaVersion");
     const profiles = state.environments["9832121-sb1"].profiles;
     expect(profiles).toHaveLength(1);
     expect(profiles[0]).toMatchObject({ id: "read-profile", status: "verified", clientId: "read-client" });
@@ -176,7 +290,47 @@ describe("EnvironmentStore", () => {
 
     expect((await store.getState()).allocatedPorts).toEqual([]);
     await store.setListenerPort(53123);
-    expect(JSON.parse(await readFile(store.paths.environmentFile, "utf8")).allocatedPorts).toEqual([]);
+    const persisted = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    expect(persisted.allocatedPorts).toEqual([]);
+    expect(persisted).not.toHaveProperty("schemaVersion");
+  });
+
+  it("strips schemaVersion 3 on completion while preserving saved values", async () => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    const legacy = {
+      ...persistedEnvironmentState({
+        "9832121-sb1": {
+          accountId: "9832121-sb1",
+          environmentType: "sandbox",
+          profiles: [{ id: "existing-profile", status: "registered", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z" }]
+        }
+      }, { listener: { host: "127.0.0.1", port: 53123 }, allocatedPorts: [54000] }),
+      schemaVersion: 3
+    };
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(legacy));
+
+    expect((await store.getState()).environments["9832121-sb1"].profiles[0].clientId).toBe("keep-client");
+    expect(await store.ensureConfigurationTemplate()).toBe("completed");
+    const persisted = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
+    expect(persisted).not.toHaveProperty("schemaVersion");
+    expect(persisted.listener).toEqual(legacy.listener);
+    expect(persisted.allocatedPorts).toEqual(legacy.allocatedPorts);
+    expect(persisted.environments["9832121-sb1"].profiles[0].clientId).toBe("keep-client");
+  });
+
+  it.each([0, 4, "3", null])("rejects unsupported schemaVersion %j without changing the file", async (schemaVersion) => {
+    const root = await createWorkspace();
+    const store = new EnvironmentStore(root);
+    const raw = JSON.stringify({ ...persistedEnvironmentState(), schemaVersion });
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, raw);
+
+    await expect(store.getState()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    await expect(store.addEnvironmentTemplate("sandbox")).rejects.toMatchObject({ code: "invalid-environment-schema" });
+    expect(await readFile(store.paths.environmentFile, "utf8")).toBe(raw);
   });
 
   it("migrates the legacy data-directory ignore rule while retaining local Agent configuration ignores", async () => {
@@ -195,6 +349,7 @@ describe("EnvironmentStore", () => {
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, raw);
     await expect(store.ensureConfigurationTemplate()).rejects.toThrow("结构不受当前扩展支持");
+    await expect(store.addEnvironmentTemplate("sandbox")).rejects.toMatchObject({ code: "invalid-environment-schema" });
     expect(await readFile(store.paths.environmentFile, "utf8")).toBe(raw);
   });
 
@@ -227,4 +382,14 @@ async function createWorkspace(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "netsuite-mcp-tools-"));
   temporaryRoots.push(root);
   return root;
+}
+
+function persistedEnvironmentState(environments: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}) {
+  return {
+    workspaceId: "workspace-id",
+    listener: { host: "127.0.0.1", port: 0 },
+    allocatedPorts: [],
+    environments,
+    ...overrides
+  };
 }

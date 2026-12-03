@@ -8,7 +8,12 @@
 
 ### 新增
 
+- **状态栏增加环境配置**：未连接与已连接看板均可追加 sandbox 或 production 草稿；sandbox 自动补充下一个 `sb` 编号，production 已存在时跳过。
 - **Antigravity 工作区 MCP 配置**：在 Agent 配置生成和清理中支持 Antigravity，将 `serverUrl` 写入当前工作区 `.agents/mcp_config.json`。生成时补充 Git 忽略规则，并保护已跟踪配置和其他服务器条目。
+
+### 变更
+
+- **environment.json 移除 schemaVersion**：新写入不再包含版本字段；历史版本 1、2、3 继续兼容，并在下一次保存时移除该字段。
 
 ### 修复
 

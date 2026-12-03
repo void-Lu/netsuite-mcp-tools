@@ -37,6 +37,8 @@
 
 VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`，若内存中无 OAuth token，状态栏仍显示"未连接"而非误报"已连接"。
 
+未连接看板在 **打开连接配置** 下方提供 **增加环境连接配置**；已连接看板在 **打开 environment.json** 下方提供相同操作。选择 sandbox 或 production 后会追加草稿配置；已有 production 时会跳过。sandbox 按已有 `sb` 最大编号继续补号。
+
 ## 安装 VSIX
 
 1. 从发布物取得 `netsuite-mcp-tools-<version>.vsix`。
@@ -46,7 +48,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 ## 首次配置
 
-1. 点击状态栏的 `NetSuite MCP：未连接` 按钮。扩展会创建并打开 `/.netsuite-mcp/environment.json`，同时弹出操作下拉框；之后所有人工配置都在这个文件完成，不会逐字段弹窗询问。
+1. 点击状态栏的 `NetSuite MCP：未连接` 按钮。扩展会创建并打开 `/.netsuite-mcp/environment.json`，同时弹出操作下拉框；需要另加环境时，选择 **增加环境连接配置**，再选 sandbox 或 production。之后所有人工配置都在这个文件完成，不会逐字段弹窗询问。
 2. 在模板中编辑以下人工配置：
    - 将 `YOUR_NETSUITE_ACCOUNT_ID` 同时替换为 `environments` 的键和其中的 `accountId` 值；两处必须完全一致。
    - 将 `environmentType` 设为 `sandbox` 或 `production`。
@@ -81,6 +83,8 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 若该文件不存在、为空或仅包含空白字符，打开命令会重新初始化完整的草稿模板。对于只缺少扩展维护字段的合法 JSON，扩展会安全补全并提示"已补全"，同时保留已有 accountId、环境和 Client ID。JSON 损坏、字段类型错误或包含未知字段时不会覆盖文件，需先手动修复。
 
+新增环境会追加到 `environments`：sandbox 使用 `sb1` 起始并按最大编号递增，production 已存在时不重复添加。新写入不含 `schemaVersion`；历史 1、2、3 文件仍可读取，并会在下次保存时移除该字段。
+
 ## 断开连接与重新授权
 
 - **关闭 VS Code**：只停止本机代理并取消未完成的授权。不删除已保存的 Token，也不把已验证档案降为 `registered`。再次打开时，距过期超过 5 分钟的 Token 直接续连，不重新登录、不向 NetSuite 换新 Token。已过期或不足 5 分钟则静默刷新一次；失败才清除凭据，且不弹浏览器。
@@ -105,7 +109,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 ## 从 v0.2.x 升级
 
-v0.3.0 移除了 read/write profile 区分。升级后，已有的 `environment.json`（schema v2）会自动迁移到 v3：
+v0.3.0 移除了 read/write profile 区分。升级后，已有的 `environment.json`（schema v2）会自动迁移到当前格式：
 
 - 每个 environment 的 read 和 write profile 合并为一个（优先保留已验证的，其次保留有 clientId 的）。
 - `access` 字段被移除。

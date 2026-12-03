@@ -4,7 +4,7 @@ docs
 .codex
 .github
 .trellis
-/.netsuite-mcp/logs/
+/.netsuite-mcp
 /.vscode/mcp.json
 /.mcp.json
 out/

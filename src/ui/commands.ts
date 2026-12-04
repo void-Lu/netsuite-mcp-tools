@@ -190,7 +190,7 @@ async function addCustomTools(manager: ProfileManager, refreshStatus: () => Prom
   if (choice.value === "candidates") {
     const visible = toolsMode === "all" ? candidates : candidates.filter((candidate) => !candidate.inSuiteApps);
     if (!visible.length && toolsMode !== "all") {
-      await vscode.window.showInformationMessage("当前预设与历史候选均已启用，接下来输入新的 SuiteApp applicationId。");
+      void vscode.window.showInformationMessage("当前预设与历史候选均已启用，接下来输入新的 SuiteApp applicationId。");
       input = await promptSuiteAppInput();
     } else {
       const picked = await vscode.window.showQuickPick(visible.map((candidate) => candidateQuickPickItem(candidate, toolsMode === "all")), {
@@ -226,7 +226,7 @@ async function switchToAllToolsAndNotify(manager: ProfileManager, profileId: str
     () => manager.switchToAllTools(profileId)
   );
   await refreshStatus();
-  await vscode.window.showInformationMessage(`已切换为全部 tools（/services/mcp/v1/all，共 ${outcome.toolCount} 项），本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+  void vscode.window.showInformationMessage(`已切换为全部 tools（/services/mcp/v1/all，共 ${outcome.toolCount} 项），本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
 }
 
 async function promptSuiteAppInput(): Promise<string | undefined> {
@@ -254,7 +254,7 @@ async function addSuiteAppsAndNotify(
   );
   await refreshStatus();
   const duplicate = outcome.duplicateToolNames.length ? `；重名工具按列表顺序保留首个定义：${outcome.duplicateToolNames.join("、")}` : "";
-  await vscode.window.showInformationMessage(`已添加 ${outcome.added.length ? outcome.added.join("、") : "所选 SuiteApp（已存在）"}，检查到 ${outcome.toolCount} 项工具${duplicate}。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+  void vscode.window.showInformationMessage(`已添加 ${outcome.added.length ? outcome.added.join("、") : "所选 SuiteApp（已存在）"}，检查到 ${outcome.toolCount} 项工具${duplicate}。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
 }
 
 async function removeCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
@@ -263,7 +263,7 @@ async function removeCustomTools(manager: ProfileManager, refreshStatus: () => P
   const config = await manager.getToolsConfig();
   if (config.toolsMode === "all") return;
   if (config.suiteApps.length === 0) {
-    await vscode.window.showInformationMessage("当前没有可移除的 SuiteApp tools。");
+    void vscode.window.showInformationMessage("当前没有可移除的 SuiteApp tools。");
     return;
   }
   const items: vscode.QuickPickItem[] = config.suiteApps.map((id) => ({ label: id, description: id === "com.netsuite.mcpstandardtools" ? "标准 MCP Tools" : undefined }));
@@ -272,7 +272,7 @@ async function removeCustomTools(manager: ProfileManager, refreshStatus: () => P
   const outcome = await manager.removeSuiteApps(selected.profile.id, picked.map((item) => item.label));
   await refreshStatus();
   const empty = outcome.config.suiteApps.length === 0 ? "当前 tools 列表已为空，可随时重新添加或初始化。" : "";
-  await vscode.window.showInformationMessage(`已移除 ${outcome.removed.join("、")}。${empty}本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
+  void vscode.window.showInformationMessage(`已移除 ${outcome.removed.join("、")}。${empty}本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。`);
 }
 
 async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
@@ -289,7 +289,7 @@ async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Pr
     () => manager.resetToolsConfig(selected.profile.id)
   );
   await refreshStatus();
-  await vscode.window.showInformationMessage("已初始化为标准 MCP Tools 列表。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。");
+  void vscode.window.showInformationMessage("已初始化为标准 MCP Tools 列表。本地代理已热生效；请在 Agent 客户端刷新或重连 MCP。");
 }
 
 // ---------------------------------------------------------------------------
@@ -334,13 +334,13 @@ async function generateClientConfig(
     ...(targets.includes("cline") ? ["Cline（netsuite-mcp）"] : []),
     ...(targets.includes("antigravity") ? ["Antigravity（netsuite-mcp）"] : [])
   ];
-  await vscode.window.showInformationMessage(`已生成 MCP 配置：${[...new Set(configuredNames)].join("、")}`);
+  void vscode.window.showInformationMessage(`已生成 MCP 配置：${[...new Set(configuredNames)].join("、")}`);
 }
 
 async function disconnect(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
   await manager.disconnect();
   await refreshStatus();
-  await vscode.window.showInformationMessage("已断开 NetSuite MCP 连接。");
+  void vscode.window.showInformationMessage("已断开 NetSuite MCP 连接。");
 }
 
 async function cleanMcpConfig(configWriter: McpConfigWriter): Promise<void> {
@@ -349,7 +349,7 @@ async function cleanMcpConfig(configWriter: McpConfigWriter): Promise<void> {
     return;
   }
   await configWriter.removeAllManaged(targets);
-  await vscode.window.showInformationMessage("已清理所选 Agent 的 MCP 配置条目。");
+  void vscode.window.showInformationMessage("已清理所选 Agent 的 MCP 配置条目。");
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +363,7 @@ async function pickProfile(
 ): Promise<ProfileSummary | undefined> {
   const profiles = (await manager.listProfiles()).filter(predicate);
   if (profiles.length === 0) {
-    await vscode.window.showInformationMessage("没有符合条件的 NetSuite 连接。请先配置连接。");
+    void vscode.window.showInformationMessage("没有符合条件的 NetSuite 连接。请先配置连接。");
     return undefined;
   }
   if (profiles.length === 1) {

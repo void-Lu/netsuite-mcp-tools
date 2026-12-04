@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
 export async function ensureDirectory(path: string): Promise<void> {
@@ -22,6 +22,15 @@ export async function readBytesIfExists(path: string): Promise<Buffer | undefine
     return await readFile(path);
   } catch (error: unknown) {
     if (isNodeError(error, "ENOENT")) return undefined;
+    throw error;
+  }
+}
+
+export async function isSymbolicLink(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isSymbolicLink();
+  } catch (error: unknown) {
+    if (isNodeError(error, "ENOENT")) return false;
     throw error;
   }
 }

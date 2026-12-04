@@ -121,9 +121,9 @@ export async function connectProfile(manager: ProfileManager, profile: Connectio
   await refreshStatus();
   const failed = result.health.targetResults?.filter((target) => !target.ok) ?? [];
   if (failed.length > 0) {
-    await vscode.window.showWarningMessage(`MCP 连接已建立，但以下 SuiteApp 暂不可用：${failed.map((target) => target.targetId).join("、")}。`);
+    void vscode.window.showWarningMessage(`MCP 连接已建立，但以下 SuiteApp 暂不可用：${failed.map((target) => target.targetId).join("、")}。`);
   } else {
-    await vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
+    void vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
   }
 }
 
@@ -134,7 +134,7 @@ export async function showAndCopyRedirectUri(manager: ProfileManager): Promise<v
 export async function openEnvironmentFile(store: EnvironmentStore): Promise<void> {
   const path = store.paths.environmentFile;
   if (await readTextIfExists(path) === undefined) {
-    await vscode.window.showInformationMessage(`environment.json 尚未创建：${path}`);
+    void vscode.window.showInformationMessage(`environment.json 尚未创建：${path}`);
     return;
   }
   const document = await vscode.workspace.openTextDocument(vscode.Uri.file(path));
@@ -160,7 +160,7 @@ export async function handleNeedsFixClick(
       if (confirmed === "备份并重置") {
         const result = await manager.backupAndResetCorruptedEnvironment();
         await recoverFromFailure();
-        await vscode.window.showInformationMessage(result.backupPath ? `配置已重置，原文件备份至 ${result.backupPath}` : "配置已重置。");
+        void vscode.window.showInformationMessage(result.backupPath ? `配置已重置，原文件备份至 ${result.backupPath}` : "配置已重置。");
       }
     }
     return;
@@ -272,13 +272,13 @@ async function confirmCredentialReset(): Promise<boolean> {
 
 async function copyRedirectUri(uri: string): Promise<void> {
   await vscode.env.clipboard.writeText(uri);
-  await vscode.window.showInformationMessage(`已复制 Redirect URI：${uri}`);
+  void vscode.window.showInformationMessage(`已复制 Redirect URI：${uri}`);
 }
 
 async function openDiagnosticLog(store: EnvironmentStore): Promise<void> {
   const path = join(store.paths.logsDirectory, "netsuite-mcp.log");
   if (await readTextIfExists(path) === undefined) {
-    await vscode.window.showInformationMessage(`诊断日志尚未生成：${path}`);
+    void vscode.window.showInformationMessage(`诊断日志尚未生成：${path}`);
     return;
   }
   const document = await vscode.workspace.openTextDocument(vscode.Uri.file(path));

@@ -66,6 +66,8 @@
     "typecheck": "tsc --noEmit -p .",
     "lint": "eslint src --ext .ts",
     "test": "vitest run",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check": "npm run check:docs && npm run typecheck && npm run lint && npm test && npm run compile",
     "package": "npm run compile && vsce package"
   },
   "dependencies": {

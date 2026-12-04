@@ -1,11 +1,10 @@
 import { execFile } from "node:child_process";
-import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { promisify } from "node:util";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { applyEdits, modify, parse, ParseError } from "jsonc-parser";
 import { AgentTarget, ManagedMcpServer, NetSuiteMcpError } from "../domain/types";
-import { atomicWriteFile, ensureDirectory, isNodeError, readTextIfExists } from "../util/files";
+import { atomicWriteFile, ensureDirectory, isSymbolicLink, readTextIfExists } from "../util/files";
 
 const execFileAsync = promisify(execFile);
 const formattingOptions = { insertSpaces: true, tabSize: 2, eol: "\n" };
@@ -387,12 +386,7 @@ async function readMcpConfig(path: string, format: JsonMcpFormat): Promise<strin
 }
 
 async function assertNotSymlink(path: string): Promise<void> {
-  const stats = await lstat(path).catch((error: unknown) => {
-    if (!isNodeError(error, "ENOENT")) {
-      throw error;
-    }
-  });
-  if (stats?.isSymbolicLink()) {
+  if (await isSymbolicLink(path)) {
     throw new NetSuiteMcpError("mcp-config-symlink", `${path} 是链接。Antigravity 配置必须位于当前工作区。`);
   }
 }

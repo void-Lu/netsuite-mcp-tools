@@ -11,20 +11,36 @@ import { PortManager } from "../services/port-manager";
 import { ProfileManager } from "../services/profile-manager";
 import { RedactedLogger } from "../services/redacted-logger";
 import { McpProxy } from "../transport/mcp-proxy";
-import { runCreateEnvironmentWizard } from "../ui/environment-flows";
+import { registerCommands } from "../ui/commands";
+import { openEnvironmentFile, openEnvironmentManager, runCreateEnvironmentWizard } from "../ui/environment-flows";
 
 const vscodeWindow = vi.hoisted(() => ({
   createInputBox: vi.fn(),
   showInformationMessage: vi.fn(),
   showInputBox: vi.fn(),
-  showQuickPick: vi.fn()
+  showQuickPick: vi.fn(),
+  showWarningMessage: vi.fn(),
+  registerCommand: vi.fn(),
+  registeredCommands: new Map<string, () => Promise<void>>()
 }));
 
-vi.mock("vscode", () => ({ ThemeIcon: class {}, window: vscodeWindow }));
+vi.mock("vscode", () => ({
+  ThemeIcon: class {},
+  QuickPickItemKind: { Separator: -1 },
+  commands: { registerCommand: vscodeWindow.registerCommand },
+  window: vscodeWindow
+}));
 
 const roots: string[] = [];
 
-beforeEach(() => { vi.resetAllMocks(); });
+beforeEach(() => {
+  vi.resetAllMocks();
+  vscodeWindow.registeredCommands.clear();
+  vscodeWindow.registerCommand.mockImplementation((id: string, callback: () => Promise<void>) => {
+    vscodeWindow.registeredCommands.set(id, callback);
+    return { dispose: vi.fn() };
+  });
+});
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -77,6 +93,65 @@ describe("environment creation wizard", () => {
     await wizard;
 
     expect(vscodeWindow.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining("1234567"));
+  });
+});
+
+describe("environment management flows", () => {
+  it("routes startConnection to environment creation when only a placeholder profile exists", async () => {
+    const { store, manager } = await workspace();
+    await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+    const context = { subscriptions: [] as { dispose(): void }[] };
+    registerCommands(context as never, manager, store, undefined as never, vi.fn(async () => {}), vi.fn());
+
+    await vscodeWindow.registeredCommands.get("netsuiteMcp.startConnection")?.();
+
+    expect(vscodeWindow.showInputBox).toHaveBeenCalledOnce();
+    expect(vscodeWindow.createInputBox).not.toHaveBeenCalled();
+  });
+
+  it("shows an informational message when environment.json is missing", async () => {
+    const { store } = await workspace();
+
+    await openEnvironmentFile(store);
+
+    expect(vscodeWindow.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining(store.paths.environmentFile));
+  });
+
+  it("ignores a separator click in the environment manager", async () => {
+    const { manager } = await workspace();
+    vscodeWindow.showQuickPick.mockResolvedValueOnce({ action: "separator" }).mockResolvedValueOnce(undefined);
+
+    await openEnvironmentManager(manager, vi.fn(async () => {}));
+
+    expect(vscodeWindow.showQuickPick).toHaveBeenCalledTimes(2);
+  });
+
+  it("requires confirmation before clearing verified credentials on a Client ID edit", async () => {
+    const { store, manager } = await workspace();
+    const created = await manager.createEnvironment({ accountId: "1234567", environmentType: "sandbox", clientId: "old-client" });
+    await store.markVerified(created.profile.id);
+    const summaries = await manager.listProfiles();
+    const { input, accept } = clientIdInput();
+    vscodeWindow.showQuickPick
+      .mockResolvedValueOnce({ action: "profile", summary: summaries[0] })
+      .mockResolvedValueOnce({ action: "client" })
+      .mockResolvedValueOnce(undefined);
+    vscodeWindow.showWarningMessage.mockResolvedValueOnce(undefined);
+    const update = vi.spyOn(manager, "updateEnvironment");
+
+    const flow = openEnvironmentManager(manager, vi.fn(async () => {}));
+    await vi.waitFor(() => expect(input.show).toHaveBeenCalledOnce());
+    input.value = "new-client";
+    accept();
+    await flow;
+
+    expect(vscodeWindow.showWarningMessage).toHaveBeenCalledWith(expect.any(String), { modal: true }, "继续");
+    expect(update).not.toHaveBeenCalled();
+    expect((await store.reload()).environments["1234567"].profiles[0]).toMatchObject({
+      clientId: "old-client",
+      status: "verified"
+    });
   });
 });
 

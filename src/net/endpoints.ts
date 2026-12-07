@@ -1,6 +1,7 @@
 import { McpUpstreamTarget, NetSuiteEndpoints, NetSuiteMcpError, ToolsConfig } from "../domain/types";
 
-const ACCOUNT_ID_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ACCOUNT_ID_PATTERN = /^[a-z0-9]+(?:-sb[1-9]\d*)?$/;
+export const ACCOUNT_ID_FORMAT_ERROR = "Account ID 格式无效。请输入生产账号（如 1234567），或在 -sb 后填写正整数编号（如 1234567-sb1）。";
 export const DEFAULT_SUITEAPP_ID = "com.netsuite.mcpstandardtools";
 const SUITEAPP_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)+$/;
 
@@ -36,7 +37,7 @@ export function buildMcpTargets(host: string, toolsConfig: ToolsConfig = { tools
 export function normalizeAccountId(value: string): string {
   const normalized = value.trim().toLowerCase().replace(/_/g, "-");
   if (!ACCOUNT_ID_PATTERN.test(normalized)) {
-    throw new NetSuiteMcpError("invalid-account-id", "accountId 只能包含字母、数字和连字符，例如 9832121-sb1。");
+    throw new NetSuiteMcpError("invalid-account-id", ACCOUNT_ID_FORMAT_ERROR);
   }
   return normalized;
 }
@@ -44,14 +45,13 @@ export function normalizeAccountId(value: string): string {
 export function isPlaceholderAccountId(value: string): boolean {
   const normalized = value.trim().toLowerCase().replace(/_/g, "-");
   return normalized === "your-netsuite-account-id" || normalized === "your-production-account-id" ||
-    /^your[-_]netsuite[-_]account[-_]id(?:[-_]sb\d+)?$/i.test(value.trim());
+    /^your[-_]netsuite[-_]account[-_]id(?:[-_]sb[1-9]\d*)?$/i.test(value.trim());
 }
 
 export function suggestedAccountIdPrefix(value: string): string {
   try {
     const normalized = normalizeAccountId(value);
-    if (isPlaceholderAccountId(normalized)) return "";
-    return `${normalized.replace(/-(?:sb\d+|rp\d*)$/, "")}-sb`;
+    return `${normalized.split("-", 1)[0]}-sb`;
   } catch {
     // A missing prefix is the safe default for placeholders and malformed legacy account IDs.
     return "";
@@ -70,7 +70,7 @@ export function validatePublicClientId(value: string): string {
 }
 
 export function inferEnvironmentType(accountId: string): "sandbox" | "production" {
-  return /-sb\d+$/.test(accountId) ? "sandbox" : "production";
+  return normalizeAccountId(accountId).includes("-") ? "sandbox" : "production";
 }
 
 export function buildNetSuiteEndpoints(accountIdInput: string, toolsConfig?: ToolsConfig): NetSuiteEndpoints {

@@ -57,9 +57,9 @@ describe("McpProxy local boundary", () => {
     const proxy = new McpProxy(oauth, async () => ({
       profile,
       endpoints: {
-        accountId: "9832121-sb1",
-        host: "9832121-sb1.suitetalk.api.netsuite.com",
-        authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
+        accountId: "1234567-sb1",
+        host: "1234567-sb1.suitetalk.api.netsuite.com",
+        authorizationUrl: "https://1234567-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
         tokenUrl: "https://example.invalid/token",
         mcpUrl: `http://127.0.0.1:${address.port}/services/mcp`,
         mcpTargets: [{ kind: "suiteapp", id: "standard", url: `http://127.0.0.1:${address.port}/services/mcp` }]
@@ -115,9 +115,9 @@ describe("McpProxy local boundary", () => {
     const proxy = new McpProxy(oauth, async () => ({
       profile,
       endpoints: {
-        accountId: "9832121-sb1",
-        host: "9832121-sb1.suitetalk.api.netsuite.com",
-        authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
+        accountId: "1234567-sb1",
+        host: "1234567-sb1.suitetalk.api.netsuite.com",
+        authorizationUrl: "https://1234567-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
         tokenUrl: "https://example.invalid/token",
         mcpUrl: "https://example.invalid/mcp",
         mcpTargets: [{ kind: "suiteapp", id: "standard", url: "https://example.invalid/mcp" }]
@@ -156,9 +156,9 @@ describe("McpProxy local boundary", () => {
       async () => ({
         profile,
         endpoints: {
-          accountId: "9832121-sb1",
-          host: "9832121-sb1.suitetalk.api.netsuite.com",
-          authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
+          accountId: "1234567-sb1",
+          host: "1234567-sb1.suitetalk.api.netsuite.com",
+          authorizationUrl: "https://1234567-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
           tokenUrl: "https://example.invalid/token",
           mcpUrl: "https://example.invalid/mcp",
           mcpTargets: [{ kind: "suiteapp", id: "standard", url: "https://example.invalid/mcp" }]

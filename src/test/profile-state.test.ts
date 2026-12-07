@@ -13,7 +13,7 @@ describe("profile display status", () => {
   });
 
   it("includes the connected account in the status bar tooltip", () => {
-    expect(connectedStatusTooltip("8030199-sb1"))
-      .toBe("MCP 代理已在本机 loopback 地址运行。当前连接：8030199-sb1");
+    expect(connectedStatusTooltip("7654321-sb1"))
+      .toBe("MCP 代理已在本机 loopback 地址运行。当前连接：7654321-sb1");
   });
 });

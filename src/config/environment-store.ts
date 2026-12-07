@@ -10,7 +10,7 @@ import {
   WorkspacePaths
 } from "../domain/types";
 import { atomicWriteFile, ensureDirectory, readBytesIfExists, readTextIfExists, stableHash } from "../util/files";
-import { DEFAULT_SUITEAPP_ID, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, validatePublicClientId } from "../net/endpoints";
+import { ACCOUNT_ID_FORMAT_ERROR, DEFAULT_SUITEAPP_ID, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, validatePublicClientId } from "../net/endpoints";
 
 const DATA_DIRECTORY_LOGS_GITIGNORE_RULE = "/.netsuite-mcp/logs/";
 const LOCAL_GITIGNORE_RULES = [DATA_DIRECTORY_LOGS_GITIGNORE_RULE, "/.vscode/mcp.json", "/.mcp.json"];
@@ -113,7 +113,7 @@ export class EnvironmentStore {
     const accountId = normalizeAccountId(input.accountId);
     const clientId = validatePublicClientId(input.clientId ?? "");
     return this.mutate((state) => {
-      if (Object.keys(state.environments).some((key) => !isPlaceholderAccountId(key) && safeNormalizeAccountId(key) === accountId)) {
+      if (Object.keys(state.environments).some((key) => !isPlaceholderAccountId(key) && normalizeAccountId(key) === accountId)) {
         throw new NetSuiteMcpError("duplicate-account-id", "该 NetSuite Account ID 已存在，请在「管理环境配置」中编辑现有环境。");
       }
       if (input.environmentType === "production" && Object.values(state.environments).some((env) => !isPlaceholderAccountId(env.accountId) && env.environmentType === "production")) {
@@ -518,6 +518,7 @@ export class EnvironmentStore {
     if (value.accountId !== undefined && (typeof value.accountId !== "string" || value.accountId !== accountId)) {
       throw invalidEnvironmentSchema();
     }
+    validateStoredAccountId(accountId);
     if (value.accountId === undefined) {
       markChanged();
     }
@@ -614,13 +615,6 @@ function findProfileInState(state: EnvironmentState, profileId: string): { key: 
   return undefined;
 }
 
-function safeNormalizeAccountId(value: string): string {
-  try { return normalizeAccountId(value); } catch {
-    // Malformed legacy keys still need deterministic duplicate checks until an edit repairs them.
-    return value.trim().toLowerCase().replace(/_/g, "-");
-  }
-}
-
 function planEnvironmentUpdate(state: EnvironmentState, profileId: string, patch: UpdateEnvironmentPatch): { previousKey: string; result: UpdateEnvironmentResult } {
   const found = findProfileInState(state, profileId);
   if (!found) throw new NetSuiteMcpError("profile-not-found", "找不到连接档案。");
@@ -631,14 +625,14 @@ function planEnvironmentUpdate(state: EnvironmentState, profileId: string, patch
   const accountId = patch.accountId === undefined ? found.key : normalizeAccountId(patch.accountId);
   const environmentType = patch.environmentType ?? found.environment.environmentType;
   const nextClientId = clientId ?? found.profile.clientId?.trim() ?? "";
-  if (accountId !== found.key && Object.keys(state.environments).some((key) => key !== found.key && !isPlaceholderAccountId(key) && safeNormalizeAccountId(key) === accountId)) {
+  if (accountId !== found.key && Object.keys(state.environments).some((key) => key !== found.key && !isPlaceholderAccountId(key) && normalizeAccountId(key) === accountId)) {
     throw new NetSuiteMcpError("duplicate-account-id", "该 NetSuite Account ID 已存在，请选择其他账号。");
   }
   if (environmentType === "production" && Object.entries(state.environments).some(([key, environment]) => key !== found.key && !isPlaceholderAccountId(key) && environment.environmentType === "production")) {
     throw new NetSuiteMcpError("production-already-exists", "当前工作区已存在 production 环境配置，请在「管理环境配置」中直接编辑。");
   }
   const accountChanged = accountId !== found.key;
-  const normalizedAccountChanged = isPlaceholderAccountId(found.key) || safeNormalizeAccountId(found.key) !== safeNormalizeAccountId(accountId);
+  const normalizedAccountChanged = isPlaceholderAccountId(found.key) || normalizeAccountId(found.key) !== normalizeAccountId(accountId);
   const clientChanged = nextClientId !== (found.profile.clientId?.trim() ?? "");
   const typeChanged = environmentType !== found.environment.environmentType;
   const changedFields: UpdateEnvironmentResult["changedFields"] = [];
@@ -850,18 +844,34 @@ function isListener(value: unknown): value is EnvironmentState["listener"] {
 }
 
 function isEnvironment(accountId: string, value: unknown): value is NetSuiteEnvironment {
-  return isRecord(value) && hasOnlyKeys(value, ENVIRONMENT_FIELDS) && value.accountId === accountId &&
+  return isEnvironmentRecord(accountId, value) &&
     isEnvironmentType(value.environmentType) && Array.isArray(value.profiles) && value.profiles.every(isProfile);
 }
 
 function isV2Environment(accountId: string, value: unknown): boolean {
-  return isRecord(value) && hasOnlyKeys(value, ENVIRONMENT_FIELDS) && value.accountId === accountId &&
+  return isEnvironmentRecord(accountId, value) &&
     isEnvironmentType(value.environmentType) && Array.isArray(value.profiles) && value.profiles.every(isV2Profile);
 }
 
 function isLegacyEnvironment(accountId: string, value: unknown): value is NetSuiteEnvironment {
-  return isRecord(value) && hasOnlyKeys(value, ENVIRONMENT_FIELDS) && value.accountId === accountId &&
+  return isEnvironmentRecord(accountId, value) &&
     isEnvironmentType(value.environmentType) && Array.isArray(value.profiles) && value.profiles.every(isLegacyProfile);
+}
+
+function isEnvironmentRecord(accountId: string, value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value) || !hasOnlyKeys(value, ENVIRONMENT_FIELDS) || value.accountId !== accountId) return false;
+  validateStoredAccountId(accountId);
+  return true;
+}
+
+function validateStoredAccountId(accountId: string): void {
+  if (isPlaceholderAccountId(accountId)) return;
+  try {
+    normalizeAccountId(accountId);
+  } catch (error) {
+    throw new NetSuiteMcpError("invalid-environment-schema",
+      `environment.json 中的 ${ACCOUNT_ID_FORMAT_ERROR} 请同时修正 environments 下的账号键及对应的 accountId 值。`, error);
+  }
 }
 
 function isProfile(value: unknown): value is ConnectionProfile {
@@ -926,21 +936,17 @@ function mergeKnownSuiteApps(existing: readonly string[], added: readonly string
 function nextSandboxAccountId(environments: Record<string, NetSuiteEnvironment>): string {
   const keys = Object.keys(environments);
   const maxNumber = keys.reduce((max, key) => {
-    const match = /(?:^|[-_])sb(\d+)$/i.exec(key);
+    const match = /(?:^|[-_])sb([1-9]\d*)$/i.exec(key);
     return match ? (BigInt(match[1]) > max ? BigInt(match[1]) : max) : max;
   }, 0n);
-  const firstProduction = keys.find((key) => !key.startsWith("YOUR_") && environments[key].environmentType === "production");
-  const firstSandbox = keys.find((key) => !key.startsWith("YOUR_") && environments[key].environmentType === "sandbox");
-  const prefix = firstProduction
-    ? environments[firstProduction].accountId
-    : firstSandbox
-      ? stripSandboxSuffix(firstSandbox)
-      : TEMPLATE_ACCOUNT_ID;
+  const realKeys = keys.filter((key) => !isPlaceholderAccountId(key));
+  const firstProduction = realKeys.find((key) => environments[key].environmentType === "production");
+  const prefix = stripSandboxSuffix(firstProduction ?? realKeys[0] ?? TEMPLATE_ACCOUNT_ID);
   return `${prefix}-sb${maxNumber + 1n}`;
 }
 
 function nextProductionAccountId(environments: Record<string, NetSuiteEnvironment>): string {
-  const firstActual = Object.keys(environments).find((key) => !key.startsWith("YOUR_"));
+  const firstActual = Object.keys(environments).find((key) => !isPlaceholderAccountId(key));
   const candidate = firstActual ? stripSandboxSuffix(firstActual) : TEMPLATE_ACCOUNT_ID;
   if (environments[candidate] === undefined) {
     return candidate;
@@ -952,7 +958,7 @@ function nextProductionAccountId(environments: Record<string, NetSuiteEnvironmen
 }
 
 function stripSandboxSuffix(accountId: string): string {
-  return accountId.replace(/[-_]sb\d+$/i, "");
+  return accountId.replace(/[-_]sb[1-9]\d*$/i, "");
 }
 
 function isValidListenerPort(value: unknown): value is number {

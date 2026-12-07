@@ -21,11 +21,11 @@ describe("OAuthClient", () => {
       expires_in: 3600
     }), { status: 200 }));
     const client = new OAuthClient(fetchImplementation);
-    const endpoints = buildNetSuiteEndpoints("9832121-sb1");
+    const endpoints = buildNetSuiteEndpoints("1234567-sb1");
     const request = client.beginAuthorization(profile, endpoints, redirectUri);
     const authorizeUrl = new URL(request.authorizationUrl);
 
-    expect(authorizeUrl.origin).toBe("https://9832121-sb1.app.netsuite.com");
+    expect(authorizeUrl.origin).toBe("https://1234567-sb1.app.netsuite.com");
     expect(authorizeUrl.pathname).toBe("/app/login/oauth2/authorize.nl");
     expect(Object.fromEntries(authorizeUrl.searchParams)).toMatchObject({
       response_type: "code",
@@ -61,7 +61,7 @@ describe("OAuthClient", () => {
   it("rejects unknown or replayed callback state without a token request", async () => {
     const fetchImplementation = vi.fn<typeof fetch>();
     const client = new OAuthClient(fetchImplementation);
-    const request = client.beginAuthorization(profile, buildNetSuiteEndpoints("9832121-sb1"), redirectUri);
+    const request = client.beginAuthorization(profile, buildNetSuiteEndpoints("1234567-sb1"), redirectUri);
     const callback = new URL(redirectUri);
     callback.searchParams.set("state", "invalid-state-that-is-long-enough");
     callback.searchParams.set("code", "ignored");
@@ -82,7 +82,7 @@ describe("OAuthClient", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "first-access", refresh_token: "first-refresh", expires_in: 3600 }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: "second-access", refresh_token: "second-refresh", expires_in: 3600 }), { status: 200 }));
     const client = new OAuthClient(fetchImplementation);
-    const endpoints = buildNetSuiteEndpoints("9832121-sb1");
+    const endpoints = buildNetSuiteEndpoints("1234567-sb1");
     const request = client.beginAuthorization(profile, endpoints, redirectUri);
     const callback = new URL(`${redirectUri}?state=${new URL(request.authorizationUrl).searchParams.get("state")}&code=first-code`);
     await client.completeAuthorizationCallback(callback);
@@ -100,7 +100,7 @@ describe("OAuthClient", () => {
 
   it("requires browser authorization before the proxy can obtain a token", async () => {
     const client = new OAuthClient(vi.fn<typeof fetch>());
-    await expect(client.getAccessToken(profile, buildNetSuiteEndpoints("9832121-sb1"))).rejects.toMatchObject({ code: "authorization-required" });
+    await expect(client.getAccessToken(profile, buildNetSuiteEndpoints("1234567-sb1"))).rejects.toMatchObject({ code: "authorization-required" });
   });
 
   it("reports hasActiveSession only after a token is cached", async () => {
@@ -110,7 +110,7 @@ describe("OAuthClient", () => {
       expires_in: 3600
     }), { status: 200 }));
     const client = new OAuthClient(fetchImplementation);
-    const endpoints = buildNetSuiteEndpoints("9832121-sb1");
+    const endpoints = buildNetSuiteEndpoints("1234567-sb1");
 
     expect(client.hasActiveSession(profile.id)).toBe(false);
 
@@ -126,7 +126,7 @@ describe("OAuthClient", () => {
 });
 
 describe("persisted OAuth tokens", () => {
-  const endpoints = buildNetSuiteEndpoints("9832121-sb1");
+  const endpoints = buildNetSuiteEndpoints("1234567-sb1");
   const access = "access-token-not-logged";
   const refresh = "refresh-token-not-logged";
 
@@ -460,7 +460,7 @@ function tokenFetch(): typeof fetch {
 }
 
 async function completeAuthorization(client: OAuthClient): Promise<void> {
-  const request = client.beginAuthorization(profile, buildNetSuiteEndpoints("9832121-sb1"), redirectUri);
+  const request = client.beginAuthorization(profile, buildNetSuiteEndpoints("1234567-sb1"), redirectUri);
   const callback = new URL(`${redirectUri}?state=${new URL(request.authorizationUrl).searchParams.get("state")}&code=authorization-code-not-logged`);
   await client.completeAuthorizationCallback(callback);
   await request.completion;

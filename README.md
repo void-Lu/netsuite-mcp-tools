@@ -37,7 +37,7 @@
 
 已连接时状态栏悬浮提示显示当前 Account ID。多环境工作区可在状态栏菜单选择「切换环境」，优先恢复 SecretStorage 中的授权并静默刷新；只有本机保存的活跃环境会自动续连。环境管理和连接选择列表以 `connected` 标记当前连接，其他已授权环境仍显示 `verified`。
 
-VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前代理并保留所有环境凭据；之后可直接免浏览器恢复。修改 Account ID / Client ID 或删除环境时仍会清除对应凭据。新增环境会依据当前连接或已有环境预填 `<base>-sb`，账号校验保持不变。
+VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前代理并保留所有环境凭据；之后可直接免浏览器恢复。修改 Account ID / Client ID 或删除环境时仍会清除对应凭据。新增环境会依据当前连接或已有环境预填 `<base>-sb`。填沙盒账号时请补上正整数编号（如 `1234567-sb1`），填生产账号时请去掉 `-sb`（如 `1234567`）。也可粘贴 `1234567_SB2` 这类沙盒账号写法。
 
 状态栏看板负责新增、编辑和删除环境配置。它会自动规范化 Account ID、保持环境键和值一致，并在录入 Client ID 时显示精确 Redirect URI。每个工作区最多一个 production 环境；已有 production 时请在管理菜单中编辑。`environment.json` 可随项目共享，日常配置不需要手动编辑；看板末尾保留高级打开入口。
 
@@ -82,7 +82,7 @@ VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前
 
 `environment.json` 只能保存非机密配置和扩展派生的文件元数据，可由管理员随项目共享给其他用户。`allocatedPorts` 会传递已验证工作区使用过的端口，帮助其他用户初始化新工作区时避让。若文件包含 private key、Client Secret、Certificate ID、JWT、token、认证头或其他未知字段，扩展会拒绝加载它。
 
-首次新增环境时，看板会创建并写入 `environment.json`；文件尚不存在时使用高级入口会提示配置文件路径。对于只缺少扩展维护字段的合法 JSON，扩展会安全补全并提示"已补全"，同时保留已有 accountId、环境和 Client ID。JSON 损坏、字段类型错误或包含未知字段时不会覆盖原文件；状态栏会进入「需要修复」，可手动修复或先备份再重置。
+首次新增环境时，看板会创建并写入 `environment.json`；文件尚不存在时使用高级入口会提示配置文件路径。对于只缺少扩展维护字段的合法 JSON，扩展会安全补全并提示"已补全"，同时保留已有 accountId、环境和 Client ID。JSON 损坏、字段类型错误、包含未知字段或 Account ID 格式无效时，状态栏会进入「需要修复」，原文件保留。新增、编辑和加载共用账号格式校验。若原文件使用裸 `-sb`、`-sb0` 或其他不支持的后缀，请在「需要修复」中打开文件，同时修正 `environments` 的账号键和对应的 `accountId` 值。
 
 新增环境会由看板按 Account ID 写入 `environments`，规范化后的账号键和值保持一致。每个工作区至多有一个 production 环境；已有 production 时请从「管理环境配置」编辑。新写入不含 `schemaVersion`；历史 1、2、3 文件仍可读取，并会在下次保存时移除该字段。
 

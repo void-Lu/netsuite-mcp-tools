@@ -2,7 +2,7 @@ import { join } from "node:path";
 import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { ConnectionProfile, EnvironmentType } from "../domain/types";
-import { inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, suggestedAccountIdPrefix, validatePublicClientId } from "../net/endpoints";
+import { ACCOUNT_ID_FORMAT_ERROR, inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, suggestedAccountIdPrefix, validatePublicClientId } from "../net/endpoints";
 import { ProfileManager, ProfileSummary } from "../services/profile-manager";
 import { readTextIfExists } from "../util/files";
 import { redactIdentifier } from "../util/redaction";
@@ -24,7 +24,7 @@ export async function runCreateEnvironmentWizard(manager: ProfileManager, refres
   const baseAccountId = profiles.find(({ profile }) => profile.id === manager.getActiveProfileId())?.environment.accountId ?? profiles[0]?.environment.accountId;
   const accountId = await vscode.window.showInputBox({
     title: "新增环境配置（1/3）",
-    prompt: "输入 NetSuite Account ID，例如 1234567_SB1",
+    prompt: "输入生产 Account ID（如 1234567）或带编号的沙盒 Account ID（如 1234567-sb1）",
     value: baseAccountId ? suggestedAccountIdPrefix(baseAccountId) : "",
     validateInput: (value) => {
       try {
@@ -35,8 +35,7 @@ export async function runCreateEnvironmentWizard(manager: ProfileManager, refres
         }
         return undefined;
       } catch {
-        // Keep parser details out of the interactive validation message.
-        return "Account ID 格式无效。请使用字母、数字和连字符或下划线。";
+        return ACCOUNT_ID_FORMAT_ERROR;
       }
     }
   });
@@ -202,8 +201,7 @@ async function manageProfile(manager: ProfileManager, summary: ProfileSummary, r
     const accountId = await vscode.window.showInputBox({ title: "编辑 Account ID", value: summary.environment.accountId, validateInput: (value) => {
       try { if (isPlaceholderAccountId(value)) return "请输入真实的 Account ID。"; normalizeAccountId(value); return undefined; }
       catch {
-        // Keep parser details out of the interactive validation message.
-        return "Account ID 格式无效。";
+        return ACCOUNT_ID_FORMAT_ERROR;
       }
     } });
     if (accountId === undefined) return;

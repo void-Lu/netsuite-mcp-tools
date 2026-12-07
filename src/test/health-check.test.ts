@@ -13,12 +13,12 @@ const profile: ConnectionProfile = {
 };
 
 const endpoints = {
-  accountId: "9832121-sb1",
-  host: "9832121-sb1.suitetalk.api.netsuite.com",
-  authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
-  tokenUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token",
-  mcpUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp",
-  mcpTargets: [{ kind: "suiteapp" as const, id: "standard", url: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp" }]
+  accountId: "1234567-sb1",
+  host: "1234567-sb1.suitetalk.api.netsuite.com",
+  authorizationUrl: "https://1234567-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
+  tokenUrl: "https://1234567-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token",
+  mcpUrl: "https://1234567-sb1.suitetalk.api.netsuite.com/services/mcp",
+  mcpTargets: [{ kind: "suiteapp" as const, id: "standard", url: "https://1234567-sb1.suitetalk.api.netsuite.com/services/mcp" }]
 };
 
 interface LogRecord {

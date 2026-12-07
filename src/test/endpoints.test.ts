@@ -3,41 +3,54 @@ import { buildNetSuiteEndpoints, inferEnvironmentType, isPlaceholderAccountId, n
 
 describe("NetSuite endpoint construction", () => {
   it("normalizes sandbox account ids without accepting a custom host", () => {
-    expect(normalizeAccountId(" 9832121_SB1 ")).toBe("9832121-sb1");
-    expect(buildNetSuiteEndpoints("9832121_SB1")).toEqual({
-      accountId: "9832121-sb1",
-      host: "9832121-sb1.suitetalk.api.netsuite.com",
-      authorizationUrl: "https://9832121-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
-      tokenUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token",
-      mcpUrl: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp/v1/suiteapp/com.netsuite.mcpstandardtools",
-      mcpTargets: [{ kind: "suiteapp", id: "com.netsuite.mcpstandardtools", url: "https://9832121-sb1.suitetalk.api.netsuite.com/services/mcp/v1/suiteapp/com.netsuite.mcpstandardtools" }]
+    expect(normalizeAccountId(" 1234567_SB1 ")).toBe("1234567-sb1");
+    expect(buildNetSuiteEndpoints("1234567_SB1")).toEqual({
+      accountId: "1234567-sb1",
+      host: "1234567-sb1.suitetalk.api.netsuite.com",
+      authorizationUrl: "https://1234567-sb1.app.netsuite.com/app/login/oauth2/authorize.nl",
+      tokenUrl: "https://1234567-sb1.suitetalk.api.netsuite.com/services/rest/auth/oauth2/v1/token",
+      mcpUrl: "https://1234567-sb1.suitetalk.api.netsuite.com/services/mcp/v1/suiteapp/com.netsuite.mcpstandardtools",
+      mcpTargets: [{ kind: "suiteapp", id: "com.netsuite.mcpstandardtools", url: "https://1234567-sb1.suitetalk.api.netsuite.com/services/mcp/v1/suiteapp/com.netsuite.mcpstandardtools" }]
     });
   });
 
-  it("rejects an account id that could inject an arbitrary host", () => {
-    expect(() => normalizeAccountId("9832121.example.com")).toThrow("accountId");
-    expect(() => normalizeAccountId("https://example.com")).toThrow("accountId");
+  it.each([
+    ["1234567", "1234567", "production"],
+    ["1234567-sb1", "1234567-sb1", "sandbox"],
+    ["1234567_SB2", "1234567-sb2", "sandbox"]
+  ])("normalizes %s and infers its environment type", (input, normalized, environmentType) => {
+    expect(normalizeAccountId(input)).toBe(normalized);
+    expect(inferEnvironmentType(input)).toBe(environmentType);
   });
 
-  it("uses the sandbox suffix only as an environment suggestion", () => {
-    expect(inferEnvironmentType("9832121-sb2")).toBe("sandbox");
-    expect(inferEnvironmentType("9832121")).toBe("production");
+  it.each([
+    "1234567-sb", "1234567-sb0", "1234567-sb01", "1234567-rp", "1234567-foo",
+    "1234567-sb1-sb2", "1234567.example.com", "https://example.com"
+  ])("rejects malformed Account ID %s with valid examples", (input) => {
+    expect(() => normalizeAccountId(input)).toThrow(/1234567.*1234567-sb1/);
+    expect(() => inferEnvironmentType(input)).toThrow(/1234567.*1234567-sb1/);
   });
 
   it("recognizes historical account placeholders but allows real IDs", () => {
     expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID")).toBe(true);
     expect(isPlaceholderAccountId("YOUR_PRODUCTION_ACCOUNT_ID")).toBe(true);
     expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID-sb1")).toBe(true);
+    expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID-sb0")).toBe(false);
+    expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID-sb01")).toBe(false);
     expect(isPlaceholderAccountId("1234567_SB1")).toBe(false);
   });
 
   it.each([
-    ["8030199", "8030199-sb"],
-    ["8030199-sb1", "8030199-sb"],
-    ["8030199_SB2", "8030199-sb"],
-    ["8030199-rp", "8030199-sb"],
-    ["8030199-rp3", "8030199-sb"],
+    ["7654321", "7654321-sb"],
+    ["7654321-sb1", "7654321-sb"],
+    ["7654321_SB2", "7654321-sb"],
+    ["7654321-sb", ""],
+    ["7654321-sb0", ""],
+    ["7654321-rp", ""],
+    ["7654321-foo", ""],
     ["YOUR_NETSUITE_ACCOUNT_ID", ""],
+    ["YOUR_PRODUCTION_ACCOUNT_ID", ""],
+    ["YOUR_NETSUITE_ACCOUNT_ID-sb1", ""],
     ["not an account", ""]
   ])("suggests an account prefix for %s", (accountId, expected) => {
     expect(suggestedAccountIdPrefix(accountId)).toBe(expected);
@@ -57,11 +70,11 @@ describe("NetSuite endpoint construction", () => {
 
   it("parses SuiteApp IDs and builds all, multiple, and empty targets", () => {
     expect(parseSuiteAppInput(" COM.Acme.Tools，com.acme.tools, com.other.app ")).toEqual(["com.acme.tools", "com.other.app"]);
-    expect(buildNetSuiteEndpoints("9832121", { toolsMode: "all", suiteApps: ["com.keep.app"] }).mcpTargets).toEqual([
-      { kind: "all", id: "all", url: "https://9832121.suitetalk.api.netsuite.com/services/mcp/v1/all" }
+    expect(buildNetSuiteEndpoints("1234567", { toolsMode: "all", suiteApps: ["com.keep.app"] }).mcpTargets).toEqual([
+      { kind: "all", id: "all", url: "https://1234567.suitetalk.api.netsuite.com/services/mcp/v1/all" }
     ]);
-    expect(buildNetSuiteEndpoints("9832121", { toolsMode: "suiteapps", suiteApps: ["com.a.one", "com.b.two"] }).mcpTargets).toHaveLength(2);
-    expect(buildNetSuiteEndpoints("9832121", { toolsMode: "suiteapps", suiteApps: [] }).mcpTargets).toEqual([]);
+    expect(buildNetSuiteEndpoints("1234567", { toolsMode: "suiteapps", suiteApps: ["com.a.one", "com.b.two"] }).mcpTargets).toHaveLength(2);
+    expect(buildNetSuiteEndpoints("1234567", { toolsMode: "suiteapps", suiteApps: [] }).mcpTargets).toEqual([]);
   });
 
   it("normalizes SuiteApp ID arrays for picker selections", () => {

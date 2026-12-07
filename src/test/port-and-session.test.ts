@@ -128,7 +128,7 @@ describe("workspace port and OAuth-session isolation", () => {
       currentToolsMode: "suiteapps",
       customTools: [{ name: "custom_tool", description: "first description", category: "custom" }],
       standardTools: [{ name: "ns_record", category: "standard" }],
-      accountId: "9832121-sb1",
+      accountId: "1234567-sb1",
       totalCount: 2
     });
     expect(await readFile(store.paths.environmentFile, "utf8")).toBe(before);
@@ -238,7 +238,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("starts the proxy when a verified profile already has an active session", async () => {
     const store = new EnvironmentStore(await workspace("session"));
-    const profile = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const profile = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(profile.profile.id, "client-id");
     await store.markVerified(profile.profile.id);
 
@@ -250,7 +250,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("retries with a new port when the proxy loses the availability-check race", async () => {
     const store = new EnvironmentStore(await workspace("listen-race"));
-    const profile = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const profile = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(profile.profile.id, "read-client");
     await store.markVerified(profile.profile.id);
     await store.setListenerPort(53123);
@@ -264,7 +264,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("refreshes MCP configs when the listener port changes", async () => {
     const store = new EnvironmentStore(await workspace("port-change"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     await store.setListenerPort(53123);
@@ -287,7 +287,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("does not refresh MCP configs when the listener port stays the same", async () => {
     const store = new EnvironmentStore(await workspace("port-same"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     await store.setListenerPort(53123);
@@ -306,7 +306,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const state = await initialStore.getState();
     const environment = state.environments.YOUR_NETSUITE_ACCOUNT_ID;
     const profile = environment.profiles[0];
-    environment.accountId = "9832121-sb1";
+    environment.accountId = "1234567-sb1";
     environment.environmentType = "sandbox";
     profile.clientId = "client-from-json";
     delete state.environments.YOUR_NETSUITE_ACCOUNT_ID;
@@ -325,7 +325,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("uses the persistent loopback callback URL before opening browser authorization", async () => {
     const store = new EnvironmentStore(await workspace("callback"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "public-client");
     const oauth = fakeOAuth();
     const proxy = fakeProxy();
@@ -335,7 +335,7 @@ describe("workspace port and OAuth-session isolation", () => {
     await manager.authorizeAndVerify(created.profile.id, vi.fn(async () => true));
 
     expect(proxy.start).toHaveBeenCalledWith(53123);
-    expect(oauth.authorize).toHaveBeenCalledWith(expect.objectContaining({ id: created.profile.id }), expect.objectContaining({ accountId: "9832121-sb1" }), "http://127.0.0.1:53123/oauth/callback", expect.any(Function));
+    expect(oauth.authorize).toHaveBeenCalledWith(expect.objectContaining({ id: created.profile.id }), expect.objectContaining({ accountId: "1234567-sb1" }), "http://127.0.0.1:53123/oauth/callback", expect.any(Function));
     expect(configWriter.refreshExisting).toHaveBeenCalledWith(
       expect.any(String),
       `http://127.0.0.1:53123/${created.profile.id}/mcp`,
@@ -360,9 +360,9 @@ describe("workspace port and OAuth-session isolation", () => {
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
     await manager.initialize();
     const state = await store.reload();
-    const env = state.environments["9832121-sb1"];
-    delete state.environments["9832121-sb1"];
-    state.environments["9832121-sb2"] = { ...env, accountId: "9832121-sb2" };
+    const env = state.environments["1234567-sb1"];
+    delete state.environments["1234567-sb1"];
+    state.environments["1234567-sb2"] = { ...env, accountId: "1234567-sb2" };
     await writeFile(store.paths.environmentFile, JSON.stringify(state));
 
     const synced = await manager.syncWithDiskState();
@@ -382,10 +382,10 @@ describe("workspace port and OAuth-session isolation", () => {
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
     await manager.initialize();
     const state = await store.reload();
-    const environment = state.environments["9832121-sb1"];
-    delete state.environments["9832121-sb1"];
+    const environment = state.environments["1234567-sb1"];
+    delete state.environments["1234567-sb1"];
     if (change === "external account edit") {
-      state.environments["9832121-sb2"] = { ...environment, accountId: "9832121-sb2" };
+      state.environments["1234567-sb2"] = { ...environment, accountId: "1234567-sb2" };
     }
     await writeFile(store.paths.environmentFile, JSON.stringify(state));
 
@@ -397,7 +397,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("delegates hasActiveSession to the OAuth client", async () => {
     const store = new EnvironmentStore(await workspace("has-session"));
-    const profile = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const profile = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(profile.profile.id, "read-client");
     const oauth = fakeOAuth();
     (oauth.hasActiveSession as ReturnType<typeof vi.fn>).mockReturnValue(false);
@@ -409,7 +409,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("disconnects the active session while preserving stored credentials and verified status", async () => {
     const store = new EnvironmentStore(await workspace("disconnect"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     const oauth = fakeOAuth();
@@ -435,7 +435,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("does not listen when a verified profile has no recoverable session", async () => {
     const store = new EnvironmentStore(await workspace("no-session"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     const proxy = fakeProxy();
@@ -451,7 +451,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("does not restore a non-verified profile", async () => {
     const store = new EnvironmentStore(await workspace("registered-only"));
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     const proxy = fakeProxy();
     const oauth = fakeOAuth(false);
@@ -466,7 +466,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it("restores only the workspace's saved active profile", async () => {
     const store = new EnvironmentStore(await workspace("active-profile-restore"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     const activeProfileStore = {
@@ -518,7 +518,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("clears a missing or non-verified saved profile without setting the manual disconnect flag", async () => {
     const store = new EnvironmentStore(await workspace("clear-stale-active-pointer"));
-    const draft = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const draft = await store.createDraftProfile("1234567-sb1", "sandbox");
     const saved = memoryActiveProfileState({ activeProfileId: draft.profile.id });
     const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
 
@@ -530,7 +530,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it("switches to a previously authorized profile without opening the browser", async () => {
     const store = new EnvironmentStore(await workspace("silent-profile-switch"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     let saved = { activeProfileId: first.profile.id } as { activeProfileId?: string; disconnected?: boolean };
@@ -539,7 +539,7 @@ describe("workspace port and OAuth-session isolation", () => {
       update: vi.fn(async (state: typeof saved) => { saved = { ...state }; })
     };
     const oauth = fakeOAuth();
-    const health = { verify: vi.fn(async () => ({ accountId: "9832121-sb2", profileId: second.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const health = { verify: vi.fn(async () => ({ accountId: "1234567-sb2", profileId: second.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
     const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, activeProfileStore);
     await manager.initialize();
     const openBrowser = vi.fn(async () => true);
@@ -559,7 +559,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it("silently refreshes an expired target once and keeps the old credential stored", async () => {
     const store = new EnvironmentStore(await workspace("expired-silent-switch"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     const secrets = memorySecrets({
@@ -569,7 +569,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const saved = memoryActiveProfileState({ activeProfileId: first.profile.id });
     const fetchImplementation = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ access_token: "b-new", refresh_token: "b-refresh-new", expires_in: 3600 }), { status: 200 }));
     const oauth = new OAuthClient(fetchImplementation, secrets);
-    const health = { verify: vi.fn(async (profile) => ({ accountId: "9832121-sb2", profileId: profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const health = { verify: vi.fn(async (profile) => ({ accountId: "1234567-sb2", profileId: profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
     const configWriter = { refreshExisting: vi.fn(async () => { throw new Error("tracked config"); }) } as unknown as McpConfigWriter;
     const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, configWriter, undefined, undefined, saved);
     await manager.initialize();
@@ -594,7 +594,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it("refreshes once and retries only an MCP-stage 401", async () => {
     const store = new EnvironmentStore(await workspace("mcp-401-switch"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     const secrets = memorySecrets({
@@ -606,7 +606,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const refresh = vi.spyOn(oauth, "refreshSession");
     const health = { verify: vi.fn()
       .mockRejectedValueOnce(new NetSuiteMcpError("mcp-health-rejected", "unauthorized", undefined, 401))
-      .mockResolvedValueOnce({ accountId: "9832121-sb2", profileId: second.profile.id, initialized: true, listedTools: true }) } as unknown as HealthCheckService;
+      .mockResolvedValueOnce({ accountId: "1234567-sb2", profileId: second.profile.id, initialized: true, listedTools: true }) } as unknown as HealthCheckService;
     const saved = memoryActiveProfileState({ activeProfileId: first.profile.id });
     const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
     await manager.initialize();
@@ -623,7 +623,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it("does not retry a token-stage 401 as an MCP-stage 401", async () => {
     const store = new EnvironmentStore(await workspace("token-401-switch"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     const secrets = memorySecrets({
@@ -646,7 +646,7 @@ describe("workspace port and OAuth-session isolation", () => {
   it.each(["refresh failure", "retry failure"] as const)("falls back to browser after %s without losing connection A", async (failurePoint) => {
     const store = new EnvironmentStore(await workspace("switch-fallback"));
     const first = await verifiedProfile(store);
-    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    const second = await store.createDraftProfile("1234567-sb2", "sandbox");
     await store.registerProfile(second.profile.id, "client-id");
     await store.markVerified(second.profile.id);
     const secrets = memorySecrets({
@@ -681,7 +681,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const oldToken = serializePersistedToken({ accessToken: "old-access", expiresAt: Date.now() + 600_000, refreshToken: "old-refresh" });
     const secrets = memorySecrets({ [profile.profile.id]: oldToken });
     const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
-    await oauth.restorePersistedSession(profile.profile, buildNetSuiteEndpoints("9832121-sb1"));
+    await oauth.restorePersistedSession(profile.profile, buildNetSuiteEndpoints("1234567-sb1"));
     const failure = new Error("health failed");
 
     await expect(oauth.preserveSessionOnFailure(profile.profile.id, async () => {
@@ -690,7 +690,7 @@ describe("workspace port and OAuth-session isolation", () => {
     })).rejects.toBe(failure);
 
     expect(secrets.data.get(profile.profile.id)).toBe(oldToken);
-    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("9832121-sb1"))).resolves.toBe("old-access");
+    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("1234567-sb1"))).resolves.toBe("old-access");
     const write = vi.spyOn(secrets, "set");
     const remove = vi.spyOn(secrets, "delete");
     await expect(oauth.preserveSessionOnFailure(profile.profile.id, async () => { throw failure; })).rejects.toBe(failure);
@@ -725,7 +725,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(openBrowser).toHaveBeenCalledOnce();
     expect(fetchImplementation).toHaveBeenCalledOnce();
     expect(secrets.data.get(profile.profile.id)).toBe(original);
-    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("9832121-sb1"))).resolves.toBe("old-access");
+    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("1234567-sb1"))).resolves.toBe("old-access");
     expect(manager.getActiveProfileId()).toBe(profile.profile.id);
     await expect(manager.resolveProxyRoute(profile.profile.id)).resolves.toMatchObject({ profile: { id: profile.profile.id } });
   });
@@ -737,7 +737,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const saved = memoryActiveProfileState();
     const fetchImplementation = vi.fn<typeof fetch>();
     const oauth = new OAuthClient(fetchImplementation, secrets);
-    const health = { verify: vi.fn(async () => ({ accountId: "9832121-sb1", profileId: profile.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const health = { verify: vi.fn(async () => ({ accountId: "1234567-sb1", profileId: profile.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
     const firstProxy = fakeProxy();
     const firstManager = new ProfileManager(store, oauth, health, fakePortManager(), firstProxy as unknown as McpProxy, undefined, undefined, undefined, saved);
     await firstManager.initialize();
@@ -901,7 +901,7 @@ describe("workspace port and OAuth-session isolation", () => {
     (oauth.deleteStoredToken as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("secret-locked"));
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy);
 
-    await expect(manager.updateEnvironment(created.profile.id, { accountId: "9832121-sb2" })).rejects.toThrow("secret-locked");
+    await expect(manager.updateEnvironment(created.profile.id, { accountId: "1234567-sb2" })).rejects.toThrow("secret-locked");
     expect(await readFile(store.paths.environmentFile, "utf8")).toBe(original);
   });
 
@@ -929,15 +929,15 @@ describe("workspace port and OAuth-session isolation", () => {
     const proxy = fakeProxy();
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
 
-    const updated = await manager.updateEnvironment(created.profile.id, { accountId: "9832121-sb2", clientId: "replacement-client" });
+    const updated = await manager.updateEnvironment(created.profile.id, { accountId: "1234567-sb2", clientId: "replacement-client" });
 
     expect(secrets.data.has(created.profile.id)).toBe(false);
     expect(deleteSecret.mock.invocationCallOrder[0]).toBeLessThan(invalidate.mock.invocationCallOrder[0]);
     expect(proxy.invalidateToolsConfig).toHaveBeenCalledWith(created.profile.id);
     expect(proxy.stop).toHaveBeenCalledOnce();
-    expect(updated).toMatchObject({ environment: { accountId: "9832121-sb2" }, profile: { id: created.profile.id, status: "registered", clientId: "replacement-client" }, credentialsInvalidated: true });
+    expect(updated).toMatchObject({ environment: { accountId: "1234567-sb2" }, profile: { id: created.profile.id, status: "registered", clientId: "replacement-client" }, credentialsInvalidated: true });
     expect(updated.profile.verifiedAt).toBeUndefined();
-    expect(await store.findProfile(created.profile.id)).toMatchObject({ environment: { accountId: "9832121-sb2" } });
+    expect(await store.findProfile(created.profile.id)).toMatchObject({ environment: { accountId: "1234567-sb2" } });
   });
 
   it("keeps the proxy running while another browser authorization is pending after deletion", async () => {
@@ -1010,9 +1010,9 @@ describe("workspace port and OAuth-session isolation", () => {
     await manager.initialize();
     const activeProfile = (await store.findProfile(created.profile.id))?.profile;
     const state = await store.reload();
-    const environment = state.environments["9832121-sb1"];
-    delete state.environments["9832121-sb1"];
-    state.environments["9832121-sb2"] = { ...environment, accountId: "9832121-sb2" };
+    const environment = state.environments["1234567-sb1"];
+    delete state.environments["1234567-sb1"];
+    state.environments["1234567-sb2"] = { ...environment, accountId: "1234567-sb2" };
     await writeFile(store.paths.environmentFile, JSON.stringify(state));
 
     await manager.syncWithDiskState();
@@ -1046,7 +1046,7 @@ describe("workspace port and OAuth-session isolation", () => {
 
   it("disconnects without changing secrets or persistent profile statuses", async () => {
     const store = new EnvironmentStore(await workspace("registered-secret"));
-    const registered = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const registered = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(registered.profile.id, "client-id");
     const other = await verifiedProfile(store);
     const secrets = memorySecrets({
@@ -1104,7 +1104,7 @@ describe("workspace port and OAuth-session isolation", () => {
     });
     secrets.delete = async () => { throw new Error("secret-locked"); };
     const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
-    await oauth.restorePersistedSession(created.profile, buildNetSuiteEndpoints("9832121-sb1"));
+    await oauth.restorePersistedSession(created.profile, buildNetSuiteEndpoints("1234567-sb1"));
     const proxy = fakeProxy();
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
 
@@ -1135,7 +1135,7 @@ describe("workspace port and OAuth-session isolation", () => {
     const oauth = new OAuthClient(fetchImplementation, secrets);
     const proxy = fakeProxy();
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
-    const request = oauth.beginAuthorization(profile, buildNetSuiteEndpoints("9832121-sb1"), "http://127.0.0.1:53123/oauth/callback");
+    const request = oauth.beginAuthorization(profile, buildNetSuiteEndpoints("1234567-sb1"), "http://127.0.0.1:53123/oauth/callback");
     const callback = new URL(`http://127.0.0.1:53123/oauth/callback?state=${new URL(request.authorizationUrl).searchParams.get("state")}&code=late-code`);
     const completing = oauth.completeAuthorizationCallback(callback);
     await vi.waitFor(() => expect(fetchImplementation).toHaveBeenCalledTimes(1));
@@ -1196,7 +1196,7 @@ function fakeOAuth(session = true): OAuthClient {
 }
 
 async function verifiedProfile(store: EnvironmentStore): Promise<Awaited<ReturnType<EnvironmentStore["createDraftProfile"]>>> {
-  const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+  const created = await store.createDraftProfile("1234567-sb1", "sandbox");
   await store.registerProfile(created.profile.id, "client-id");
   await store.markVerified(created.profile.id);
   return created;

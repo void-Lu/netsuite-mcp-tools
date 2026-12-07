@@ -27,30 +27,109 @@ describe("EnvironmentStore", () => {
     expect(updated.credentialsInvalidated).toBe(true);
   });
 
-  it("rejects placeholder accounts and replaces a single empty placeholder template", async () => {
+  it.each([
+    "YOUR_NETSUITE_ACCOUNT_ID", "YOUR_PRODUCTION_ACCOUNT_ID", "YOUR_NETSUITE_ACCOUNT_ID-sb1"
+  ])("loads and replaces the historical placeholder %s", async (accountId) => {
     const store = new EnvironmentStore(await createWorkspace());
-    await expect(store.createEnvironment({ accountId: "YOUR_NETSUITE_ACCOUNT_ID", environmentType: "sandbox" }))
+    await expect(store.createEnvironment({ accountId, environmentType: "sandbox" }))
       .rejects.toMatchObject({ code: "invalid-account-id" });
-    await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+    await store.createDraftProfile(accountId, "sandbox");
+    expect((await store.reload()).environments[accountId].accountId).toBe(accountId);
+    await expect(store.ensureConfigurationTemplate()).resolves.toBe("completed");
 
     const created = await store.createEnvironment({ accountId: "1234567_SB1", environmentType: "sandbox" });
 
-    expect(created.replacedPlaceholder).toBe("YOUR_NETSUITE_ACCOUNT_ID");
+    expect(created.replacedPlaceholder).toBe(accountId);
     expect((await store.reload()).environments).toEqual({ "1234567-sb1": created.environment });
+  });
+
+  it.each(["YOUR_NETSUITE_ACCOUNT_ID-sb0", "YOUR_NETSUITE_ACCOUNT_ID-sb01"])(
+    "rejects malformed sandbox suffixes on draft template IDs: %s",
+    async (accountId) => {
+      const store = new EnvironmentStore(await createWorkspace());
+
+      await expect(store.createDraftProfile(accountId, "sandbox"))
+        .rejects.toMatchObject({ code: "invalid-environment-schema" });
+      expect((await store.reload()).environments).toEqual({});
+    }
+  );
+
+  it("loads production and numbered sandbox Account IDs in their stored spelling", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const ids = ["1234567", "1234567-sb1", "1234567_SB2"];
+    const environments = Object.fromEntries(ids.map((accountId) => [accountId, {
+      accountId,
+      environmentType: accountId === "1234567" ? "production" : "sandbox",
+      profiles: [{ id: accountId, status: "draft", clientId: "", createdAt: "2026-01-01T00:00:00.000Z" }]
+    }]));
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState(environments)));
+
+    expect((await store.load()).environments).toEqual(environments);
+  });
+
+  it.each(["1234567-sb", "1234567-sb0", "1234567-rp", "1234567-foo"])(
+    "rejects malformed Account ID %s on create, update, load and completion",
+    async (accountId) => {
+      const store = new EnvironmentStore(await createWorkspace());
+      const { profile } = await store.createEnvironment({ accountId: "1234567-sb1", environmentType: "sandbox" });
+      const path = store.paths.environmentFile;
+      const original = await readFile(path, "utf8");
+      const formatError = { code: "invalid-account-id", message: expect.stringContaining("1234567-sb1") };
+
+      await expect(store.createEnvironment({ accountId, environmentType: "sandbox" })).rejects.toMatchObject(formatError);
+      await expect(store.updateEnvironment(profile.id, { accountId })).rejects.toMatchObject(formatError);
+      expect(await readFile(path, "utf8")).toBe(original);
+
+      const invalid = JSON.stringify(persistedEnvironmentState({
+        [accountId]: { accountId, environmentType: "sandbox", profiles: [profile] }
+      }));
+      await writeFile(path, invalid);
+      const schemaError = { code: "invalid-environment-schema", message: expect.stringContaining("1234567-sb1") };
+      await expect(new EnvironmentStore(store.paths.workspaceRoot).load()).rejects.toMatchObject(schemaError);
+      await expect(store.reload()).rejects.toMatchObject(schemaError);
+      await expect(store.ensureConfigurationTemplate()).rejects.toMatchObject(schemaError);
+      expect(await readFile(path, "utf8")).toBe(invalid);
+    }
+  );
+
+  it.each([1, 2, 3])("checks Account IDs when loading schema v%i", async (schemaVersion) => {
+    const store = new EnvironmentStore(await createWorkspace());
+    const accountId = "1234567-sb";
+    const profile = {
+      id: "profile",
+      status: "draft",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      ...(schemaVersion < 3 ? { access: "read" } : {}),
+      ...(schemaVersion === 1 ? { publicCertificatePath: "", privateKeyPath: "", expiresAt: "" } : {})
+    };
+    await mkdir(store.paths.dataDirectory, { recursive: true });
+    await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState({
+      [accountId]: {
+        accountId,
+        environmentType: "sandbox",
+        profiles: [profile]
+      }
+    }, { schemaVersion })));
+
+    await expect(store.load()).rejects.toMatchObject({
+      code: "invalid-environment-schema",
+      message: expect.stringContaining("1234567-sb1")
+    });
   });
 
   it("detects duplicates against legacy uppercase underscore keys", async () => {
     const store = new EnvironmentStore(await createWorkspace());
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, JSON.stringify(persistedEnvironmentState({
-      "9832121_SB1": {
-        accountId: "9832121_SB1",
+      "1234567_SB1": {
+        accountId: "1234567_SB1",
         environmentType: "sandbox",
         profiles: [{ id: "legacy-profile", status: "draft", clientId: "", createdAt: "2026-01-01T00:00:00.000Z" }]
       }
     })));
 
-    await expect(store.createEnvironment({ accountId: "9832121-sb1", environmentType: "sandbox" }))
+    await expect(store.createEnvironment({ accountId: "1234567-sb1", environmentType: "sandbox" }))
       .rejects.toMatchObject({ code: "duplicate-account-id" });
   });
 
@@ -121,15 +200,15 @@ describe("EnvironmentStore", () => {
   it("keeps Public Client IDs for different account IDs in independent profiles", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    const sandbox = await store.createDraftProfile("9832121-sb1", "sandbox");
-    const production = await store.createDraftProfile("9832121", "production");
+    const sandbox = await store.createDraftProfile("1234567-sb1", "sandbox");
+    const production = await store.createDraftProfile("1234567", "production");
     await store.registerProfile(sandbox.profile.id, "sandbox-client");
     await store.registerProfile(production.profile.id, "production-client");
 
     const state = await store.getState();
-    expect(state.environments["9832121-sb1"].profiles[0]).toMatchObject({ clientId: "sandbox-client" });
-    expect(state.environments["9832121"].profiles[0]).toMatchObject({ clientId: "production-client" });
-    expect(state.environments["9832121-sb1"].profiles[0].id).not.toBe(state.environments["9832121"].profiles[0].id);
+    expect(state.environments["1234567-sb1"].profiles[0]).toMatchObject({ clientId: "sandbox-client" });
+    expect(state.environments["1234567"].profiles[0]).toMatchObject({ clientId: "production-client" });
+    expect(state.environments["1234567-sb1"].profiles[0].id).not.toBe(state.environments["1234567"].profiles[0].id);
     const gitIgnore = await readFile(join(root, ".gitignore"), "utf8");
     expect(gitIgnore).toContain("/.netsuite-mcp/logs/");
     expect(gitIgnore).toContain("/.vscode/mcp.json");
@@ -139,8 +218,8 @@ describe("EnvironmentStore", () => {
 
   it("refuses to silently change an existing environment type", async () => {
     const store = new EnvironmentStore(await createWorkspace());
-    await store.createDraftProfile("9832121", "production");
-    await expect(store.createDraftProfile("9832121", "sandbox")).rejects.toThrow("环境标签");
+    await store.createDraftProfile("1234567", "production");
+    await expect(store.createDraftProfile("1234567", "sandbox")).rejects.toThrow("环境标签");
   });
 
   it("creates an editable client-only template without token, secret or certificate fields", async () => {
@@ -192,10 +271,10 @@ describe("EnvironmentStore", () => {
   });
 
   it.each([
-    [["9832121-sb1"], "9832121-sb2"],
-    [["9832121-sb2"], "9832121-sb3"],
-    [["9832121_SB2"], "9832121-sb3"],
-    [["9832121-sb1", "9832121-sb3"], "9832121-sb4"]
+    [["1234567-sb1"], "1234567-sb2"],
+    [["1234567-sb2"], "1234567-sb3"],
+    [["1234567_SB2"], "1234567-sb3"],
+    [["1234567-sb1", "1234567-sb3"], "1234567-sb4"]
   ])("adds sandbox after the highest existing number: %j → %s", async (keys, expected) => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
@@ -217,20 +296,27 @@ describe("EnvironmentStore", () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
     const existing = {
-      accountId: "9832121",
+      accountId: "1234567",
       environmentType: "production",
       profiles: [{ id: "verified-profile", status: "verified", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z", verifiedAt: "2026-01-02T00:00:00.000Z" }]
     };
-    const initial = persistedEnvironmentState({ "9832121": existing }, { listener: { host: "127.0.0.1", port: 53123 }, allocatedPorts: [54000] });
+    const initial = persistedEnvironmentState({ "1234567": existing }, { listener: { host: "127.0.0.1", port: 53123 }, allocatedPorts: [54000] });
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, JSON.stringify(initial));
 
-    expect(await store.addEnvironmentTemplate("sandbox")).toMatchObject({ status: "appended", accountId: "9832121-sb1" });
+    expect(await store.addEnvironmentTemplate("sandbox")).toMatchObject({ status: "appended", accountId: "1234567-sb1" });
     const state = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
     expect(state.workspaceId).toBe(initial.workspaceId);
     expect(state.listener).toEqual(initial.listener);
     expect(state.allocatedPorts).toEqual(initial.allocatedPorts);
-    expect(state.environments["9832121"]).toEqual(existing);
+    expect(state.environments["1234567"]).toEqual(existing);
+  });
+
+  it("strips the sandbox suffix when the source account has a production label", async () => {
+    const store = new EnvironmentStore(await createWorkspace());
+    await store.createEnvironment({ accountId: "1234567-sb1", environmentType: "production" });
+
+    await expect(store.addEnvironmentTemplate("sandbox")).resolves.toMatchObject({ status: "appended", accountId: "1234567-sb2" });
   });
 
   it("uses the production fallback when the default template key is occupied", async () => {
@@ -244,8 +330,8 @@ describe("EnvironmentStore", () => {
   it("derives production from an existing sandbox account and refuses when both placeholders are occupied", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    await store.createDraftProfile("9832121-sb1", "sandbox");
-    expect(await store.addEnvironmentTemplate("production")).toMatchObject({ status: "appended", accountId: "9832121" });
+    await store.createDraftProfile("1234567-sb1", "sandbox");
+    expect(await store.addEnvironmentTemplate("production")).toMatchObject({ status: "appended", accountId: "1234567" });
 
     const occupiedRoot = await createWorkspace();
     const occupiedStore = new EnvironmentStore(occupiedRoot);
@@ -259,7 +345,7 @@ describe("EnvironmentStore", () => {
   it("skips production without writing when any production already exists", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    await store.createDraftProfile("9832121", "production");
+    await store.createDraftProfile("1234567", "production");
     const original = await readFile(store.paths.environmentFile, "utf8");
     const fixedTime = new Date("2026-01-01T00:00:00.000Z");
     await utimes(store.paths.environmentFile, fixedTime, fixedTime);
@@ -273,16 +359,16 @@ describe("EnvironmentStore", () => {
   it("reads the latest disk contents instead of overwriting manual edits from its cache", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    await store.createDraftProfile("9832121-sb1", "sandbox");
+    await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.getState();
     const diskState = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
-    diskState.environments["9832121-sb1"].profiles[0].clientId = "manual-edit";
+    diskState.environments["1234567-sb1"].profiles[0].clientId = "manual-edit";
     await writeFile(store.paths.environmentFile, JSON.stringify(diskState));
 
     await store.addEnvironmentTemplate("sandbox");
     const updated = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
-    expect(updated.environments["9832121-sb1"].profiles[0].clientId).toBe("manual-edit");
-    expect(updated.environments["9832121-sb2"]).toBeDefined();
+    expect(updated.environments["1234567-sb1"].profiles[0].clientId).toBe("manual-edit");
+    expect(updated.environments["1234567-sb2"]).toBeDefined();
   });
 
   it("safely completes a partial schema while retaining a manually entered Public Client ID", async () => {
@@ -290,11 +376,11 @@ describe("EnvironmentStore", () => {
     const store = new EnvironmentStore(root);
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, JSON.stringify({
-      environments: { "9832121-sb1": { profiles: [{ clientId: "existing-client-id" }] } }
+      environments: { "1234567-sb1": { profiles: [{ clientId: "existing-client-id" }] } }
     }));
 
     expect(await store.ensureConfigurationTemplate()).toBe("completed");
-    const profile = (await store.getState()).environments["9832121-sb1"].profiles[0];
+    const profile = (await store.getState()).environments["1234567-sb1"].profiles[0];
     expect(profile).toMatchObject({ clientId: "existing-client-id", status: "draft" });
     expect(profile.id).toMatch(/^[0-9a-f-]{36}$/i);
     expect(Date.parse(profile.createdAt)).toBeGreaterThan(0);
@@ -309,8 +395,8 @@ describe("EnvironmentStore", () => {
       listener: { host: "127.0.0.1", port: 53123 },
       knownSuiteApps: ["com.team.tools"],
       environments: {
-        "9832121-sb1": {
-          accountId: "9832121-sb1",
+        "1234567-sb1": {
+          accountId: "1234567-sb1",
           environmentType: "sandbox",
           profiles: [{
             id: "legacy-profile", access: "read", status: "verified", clientId: "legacy-client", certificateId: "legacy-cert",
@@ -342,8 +428,8 @@ describe("EnvironmentStore", () => {
       listener: { host: "127.0.0.1", port: 53123 },
       allocatedPorts: [53123],
       environments: {
-        "9832121-sb1": {
-          accountId: "9832121-sb1",
+        "1234567-sb1": {
+          accountId: "1234567-sb1",
           environmentType: "sandbox",
           profiles: [
             { id: "read-profile", access: "read", status: "verified", clientId: "read-client", createdAt: "2026-07-28T00:00:00.000Z", verifiedAt: "2026-07-28T12:00:00.000Z" },
@@ -359,7 +445,7 @@ describe("EnvironmentStore", () => {
     const state = await store.getState();
     expect(state).not.toHaveProperty("schemaVersion");
     expect(state.knownSuiteApps).toEqual([]);
-    const profiles = state.environments["9832121-sb1"].profiles;
+    const profiles = state.environments["1234567-sb1"].profiles;
     expect(profiles).toHaveLength(1);
     expect(profiles[0]).toMatchObject({ id: "read-profile", status: "verified", clientId: "read-client" });
     expect(profiles[0]).not.toHaveProperty("access");
@@ -374,8 +460,8 @@ describe("EnvironmentStore", () => {
       listener: { host: "127.0.0.1", port: 53123 },
       allocatedPorts: [],
       environments: {
-        "9832121-sb1": {
-          accountId: "9832121-sb1",
+        "1234567-sb1": {
+          accountId: "1234567-sb1",
           environmentType: "sandbox",
           profiles: [
             { id: "read-profile", access: "read", status: "draft", clientId: "", createdAt: "2026-07-28T00:00:00.000Z" },
@@ -388,7 +474,7 @@ describe("EnvironmentStore", () => {
     await writeFile(store.paths.environmentFile, JSON.stringify(v2));
 
     await store.ensureConfigurationTemplate();
-    const profiles = (await store.getState()).environments["9832121-sb1"].profiles;
+    const profiles = (await store.getState()).environments["1234567-sb1"].profiles;
     expect(profiles).toHaveLength(1);
     expect(profiles[0]).toMatchObject({ id: "write-profile", clientId: "write-client" });
   });
@@ -416,8 +502,8 @@ describe("EnvironmentStore", () => {
     const store = new EnvironmentStore(root);
     const legacy = {
       ...persistedEnvironmentState({
-        "9832121-sb1": {
-          accountId: "9832121-sb1",
+        "1234567-sb1": {
+          accountId: "1234567-sb1",
           environmentType: "sandbox",
           profiles: [{ id: "existing-profile", status: "registered", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z" }]
         }
@@ -427,13 +513,13 @@ describe("EnvironmentStore", () => {
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, JSON.stringify(legacy));
 
-    expect((await store.getState()).environments["9832121-sb1"].profiles[0].clientId).toBe("keep-client");
+    expect((await store.getState()).environments["1234567-sb1"].profiles[0].clientId).toBe("keep-client");
     expect(await store.ensureConfigurationTemplate()).toBe("completed");
     const persisted = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
     expect(persisted).not.toHaveProperty("schemaVersion");
     expect(persisted.listener).toEqual(legacy.listener);
     expect(persisted.allocatedPorts).toEqual(legacy.allocatedPorts);
-    expect(persisted.environments["9832121-sb1"].profiles[0].clientId).toBe("keep-client");
+    expect(persisted.environments["1234567-sb1"].profiles[0].clientId).toBe("keep-client");
   });
 
   it.each([0, 4, "3", null])("rejects unsupported schemaVersion %j without changing the file", async (schemaVersion) => {
@@ -453,7 +539,7 @@ describe("EnvironmentStore", () => {
     const root = await createWorkspace();
     await writeFile(join(root, ".gitignore"), "/.netsuite-mcp/\n/.vscode/mcp.json\n/.mcp.json\nnode_modules/\n");
     const store = new EnvironmentStore(root);
-    await store.createDraftProfile("9832121-sb1", "sandbox");
+    await store.createDraftProfile("1234567-sb1", "sandbox");
 
     expect(await readFile(join(root, ".gitignore"), "utf8")).toBe("/.vscode/mcp.json\n/.mcp.json\nnode_modules/\n/.netsuite-mcp/logs/\n");
   });
@@ -463,7 +549,7 @@ describe("EnvironmentStore", () => {
     const original = "/.netsuite-mcp\n/.vscode/mcp.json\n/.mcp.json\nnode_modules/\n";
     await writeFile(join(root, ".gitignore"), original);
     const store = new EnvironmentStore(root);
-    await store.createDraftProfile("9832121-sb1", "sandbox");
+    await store.createDraftProfile("1234567-sb1", "sandbox");
 
     expect(await readFile(join(root, ".gitignore"), "utf8")).toBe(original);
   });
@@ -471,7 +557,7 @@ describe("EnvironmentStore", () => {
   it("rejects unknown sensitive fields without overwriting the original file", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    const raw = JSON.stringify({ environments: { "9832121-sb1": { profiles: [{ clientId: "keep-client", accessToken: "must-not-persist" }] } } }, null, 2);
+    const raw = JSON.stringify({ environments: { "1234567-sb1": { profiles: [{ clientId: "keep-client", accessToken: "must-not-persist" }] } } }, null, 2);
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, raw);
     await expect(store.ensureConfigurationTemplate()).rejects.toThrow("结构不受当前扩展支持");
@@ -531,8 +617,8 @@ describe("EnvironmentStore", () => {
       allocatedPorts: [],
       knownSuiteApps: ["Com.Acme.Tools"],
       environments: {
-        "9832121-sb1": {
-          accountId: "9832121-sb1",
+        "1234567-sb1": {
+          accountId: "1234567-sb1",
           environmentType: "sandbox",
           profiles: schemaVersion === 1
             ? [{ id: "profile", access: "read", status: "registered", clientId: "keep", certificateId: "cert", publicCertificatePath: "cert.pub", privateKeyPath: "cert.key", expiresAt: "2027-01-01T00:00:00.000Z", createdAt: "2026-01-01T00:00:00.000Z" }]
@@ -561,8 +647,8 @@ describe("EnvironmentStore", () => {
 
   it("completes a legacy current file with empty knownSuiteApps and preserves its clientId", async () => {
     const store = new EnvironmentStore(await createWorkspace());
-    const state = persistedEnvironmentState({ "9832121-sb1": {
-      accountId: "9832121-sb1", environmentType: "sandbox",
+    const state = persistedEnvironmentState({ "1234567-sb1": {
+      accountId: "1234567-sb1", environmentType: "sandbox",
       profiles: [{ id: "profile", status: "registered", clientId: "keep-client", createdAt: "2026-01-01T00:00:00.000Z" }]
     } });
     await mkdir(store.paths.dataDirectory, { recursive: true });
@@ -606,7 +692,7 @@ describe("EnvironmentStore", () => {
       ...(schemaVersion === 2 ? { allocatedPorts: [] } : {}),
       toolsMode: "custom",
       SuiteApps: ["com.acme.tools"],
-      environments: { "9832121-sb1": { accountId: "9832121-sb1", environmentType: "sandbox", profiles: [profileRecord] } }
+      environments: { "1234567-sb1": { accountId: "1234567-sb1", environmentType: "sandbox", profiles: [profileRecord] } }
     });
     await mkdir(store.paths.dataDirectory, { recursive: true });
     await writeFile(store.paths.environmentFile, original);
@@ -616,10 +702,10 @@ describe("EnvironmentStore", () => {
 
   it("preserves a manual clientId when adding SuiteApps from cached state", async () => {
     const store = new EnvironmentStore(await createWorkspace());
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.getState();
     const disk = JSON.parse(await readFile(store.paths.environmentFile, "utf8"));
-    disk.environments["9832121-sb1"].profiles[0].clientId = "manual-client";
+    disk.environments["1234567-sb1"].profiles[0].clientId = "manual-client";
     await writeFile(store.paths.environmentFile, JSON.stringify(disk));
     await store.addSuiteApps(["com.acme.tools"]);
     expect((await store.findProfile(created.profile.id))?.profile.clientId).toBe("manual-client");
@@ -628,7 +714,7 @@ describe("EnvironmentStore", () => {
   it("reverts a verified profile to registered on markRegistered", async () => {
     const root = await createWorkspace();
     const store = new EnvironmentStore(root);
-    const created = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     expect((await store.findProfile(created.profile.id))?.profile.status).toBe("verified");

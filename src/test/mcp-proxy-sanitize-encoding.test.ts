@@ -64,7 +64,7 @@ describe("McpProxy tools/list sanitize encoding", () => {
       async () => ({
         profile,
         endpoints: {
-          accountId: "9832121-sb1",
+          accountId: "1234567-sb1",
           host: "127.0.0.1",
           authorizationUrl: "https://example.invalid/authorize",
           tokenUrl: "https://example.invalid/token",

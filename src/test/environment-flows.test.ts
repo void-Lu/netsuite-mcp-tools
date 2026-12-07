@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { InputBox } from "vscode";
+import type { InputBox, InputBoxOptions } from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { OAuthClient } from "../net/oauth-client";
 import { HealthCheckService } from "../services/health-check";
@@ -51,27 +51,27 @@ afterEach(async () => {
 describe("environment creation wizard", () => {
   it("prefills the new Account ID from the first real environment", async () => {
     const { store, manager } = await workspace();
-    await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox" });
+    await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox" });
     vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
 
     await runCreateEnvironmentWizard(manager, vi.fn());
 
     expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({
       title: "新增环境配置（1/3）",
-      value: "8030199-sb"
+      value: "7654321-sb"
     }));
   });
 
   it("prefers the active environment when prefilling a new Account ID", async () => {
     const { store, manager } = await workspace();
-    await store.createEnvironment({ accountId: "1111111", environmentType: "production" });
-    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox" });
+    await store.createEnvironment({ accountId: "1234567", environmentType: "production" });
+    const active = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox" });
     vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
     vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
 
     await runCreateEnvironmentWizard(manager, vi.fn());
 
-    expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({ value: "8030199-sb" }));
+    expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({ value: "7654321-sb" }));
   });
 
   it("leaves the suggested Account ID empty when only a placeholder exists", async () => {
@@ -84,18 +84,23 @@ describe("environment creation wizard", () => {
     expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({ value: "" }));
   });
 
-  it("keeps the original Account ID validation while allowing the suggested sandbox ID", async () => {
+  it("prefills a sandbox prefix and requires a complete Account ID", async () => {
     const { store, manager } = await workspace();
-    await store.createEnvironment({ accountId: "8030199", environmentType: "production" });
+    await store.createEnvironment({ accountId: "7654321", environmentType: "production" });
     vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
 
     await runCreateEnvironmentWizard(manager, vi.fn());
 
-    const options = vscodeWindow.showInputBox.mock.calls[0][0] as { validateInput: (value: string) => string | undefined };
-    expect(options.validateInput("8030199-sb")).toBeUndefined();
-    expect(options.validateInput("8030199")).toContain("已存在");
-    expect(options.validateInput("YOUR_NETSUITE_ACCOUNT_ID")).toContain("真实");
-    expect(options.validateInput("8030199/sb")).toContain("格式无效");
+    const options = vscodeWindow.showInputBox.mock.calls[0][0] as Required<Pick<InputBoxOptions, "value" | "validateInput">>;
+    expect(options.value).toBe("7654321-sb");
+    for (const input of [options.value, "7654321-sb0", "7654321-rp", "7654321-foo", "7654321/sb"]) {
+      expect(await options.validateInput(input)).toMatch(/1234567.*1234567-sb1/);
+    }
+    for (const input of ["1234567", "7654321-sb1", "7654321_SB2"]) {
+      expect(await options.validateInput(input)).toBeUndefined();
+    }
+    expect(await options.validateInput("7654321")).toContain("已存在");
+    expect(await options.validateInput("YOUR_NETSUITE_ACCOUNT_ID")).toContain("真实");
   });
 
   it("keeps invalid Client ID input open and saves a valid ID on Enter even when hide fires immediately", async () => {
@@ -151,8 +156,8 @@ describe("environment creation wizard", () => {
 describe("environment management flows", () => {
   it("shows the active connection and offers switch plus browser reauthorization", async () => {
     const { store, manager } = await workspace();
-    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
-    const other = await store.createEnvironment({ accountId: "8030199-sb2", environmentType: "sandbox", clientId: "other-client" });
+    const active = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "active-client" });
+    const other = await store.createEnvironment({ accountId: "7654321-sb2", environmentType: "sandbox", clientId: "other-client" });
     await store.markVerified(active.profile.id);
     await store.markVerified(other.profile.id);
     vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
@@ -184,8 +189,8 @@ describe("environment management flows", () => {
 
   it("routes the connected menu reauthorization action to browser authorization", async () => {
     const { store, manager } = await workspace();
-    const profile = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "client" });
-    const result = { environment: profile.environment, profile: profile.profile, health: { accountId: "8030199-sb1", profileId: profile.profile.id, initialized: true, listedTools: true } };
+    const profile = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "client" });
+    const result = { environment: profile.environment, profile: profile.profile, health: { accountId: "7654321-sb1", profileId: profile.profile.id, initialized: true, listedTools: true } };
     const authorize = vi.spyOn(manager, "authorizeAndVerify").mockResolvedValue(result);
     vscodeWindow.showQuickPick.mockImplementationOnce(async (items: Array<{ label: string }>) => items.find(({ label }) => label === "重新授权"));
     const context = { subscriptions: [] as { dispose(): void }[] };
@@ -198,12 +203,12 @@ describe("environment management flows", () => {
 
   it("shows all real environments in the switch picker and labels the active one", async () => {
     const { store, manager } = await workspace();
-    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
-    await store.createEnvironment({ accountId: "8030199", environmentType: "production", clientId: "other-client" });
+    const active = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "active-client" });
+    await store.createEnvironment({ accountId: "7654321", environmentType: "production", clientId: "other-client" });
     await store.markVerified(active.profile.id);
     vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
     vi.spyOn(manager, "isConnected").mockImplementation((id) => id === active.profile.id);
-    const result = { environment: active.environment, profile: active.profile, health: { accountId: "8030199-sb1", profileId: active.profile.id, initialized: true, listedTools: true } };
+    const result = { environment: active.environment, profile: active.profile, health: { accountId: "7654321-sb1", profileId: active.profile.id, initialized: true, listedTools: true } };
     const connect = vi.spyOn(manager, "connectOrSwitch").mockResolvedValue(result);
     const calls: Array<{ items: Array<{ label: string; description?: string; action?: () => Promise<void>; summary?: { profile: { id: string } } }>; options?: { title?: string } }> = [];
     vscodeWindow.showQuickPick.mockImplementation(async (items: typeof calls[number]["items"], options: typeof calls[number]["options"]) => {
@@ -225,7 +230,7 @@ describe("environment management flows", () => {
 
   it("shows an informational message instead of switching when only one real environment exists", async () => {
     const { store, manager } = await workspace();
-    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
+    const active = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "active-client" });
     await store.markVerified(active.profile.id);
     vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
     vi.spyOn(manager, "isConnected").mockReturnValue(true);
@@ -241,15 +246,15 @@ describe("environment management flows", () => {
 
   it("prompts for Client ID when switching to a draft environment", async () => {
     const { store, manager } = await workspace();
-    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
-    const draft = await store.createDraftProfile("8030199-sb2", "sandbox");
+    const active = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "active-client" });
+    const draft = await store.createDraftProfile("7654321-sb2", "sandbox");
     await store.markVerified(active.profile.id);
     vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
     vi.spyOn(manager, "isConnected").mockImplementation((id) => id === active.profile.id);
     const connect = vi.spyOn(manager, "connectOrSwitch").mockResolvedValue({
       environment: draft.environment,
       profile: { ...draft.profile, status: "registered", clientId: "draft-client" },
-      health: { accountId: "8030199-sb2", profileId: draft.profile.id, initialized: true, listedTools: true }
+      health: { accountId: "7654321-sb2", profileId: draft.profile.id, initialized: true, listedTools: true }
     });
     vscodeWindow.showQuickPick
       .mockImplementationOnce((items: Array<{ label: string }>) => Promise.resolve(items.find(({ label }) => label === "切换环境")))
@@ -268,7 +273,7 @@ describe("environment management flows", () => {
 
   it("keeps production connection behind its modal confirmation", async () => {
     const { manager } = await workspace();
-    const production = await manager.createEnvironment({ accountId: "8030199", environmentType: "production", clientId: "production-client" });
+    const production = await manager.createEnvironment({ accountId: "7654321", environmentType: "production", clientId: "production-client" });
     const connect = vi.spyOn(manager, "connectOrSwitch");
     vscodeWindow.showWarningMessage.mockResolvedValueOnce(undefined);
 
@@ -306,6 +311,28 @@ describe("environment management flows", () => {
     await openEnvironmentManager(manager, vi.fn(async () => {}));
 
     expect(vscodeWindow.showQuickPick).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates the Account ID in the edit prompt before updating the environment", async () => {
+    const { manager } = await workspace();
+    await manager.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox" });
+    const [summary] = await manager.listProfiles();
+    vscodeWindow.showQuickPick
+      .mockResolvedValueOnce({ action: "profile", summary })
+      .mockResolvedValueOnce({ action: "account" })
+      .mockResolvedValueOnce(undefined);
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+
+    await openEnvironmentManager(manager, vi.fn());
+
+    const options = vscodeWindow.showInputBox.mock.calls[0][0] as InputBoxOptions & Required<Pick<InputBoxOptions, "validateInput">>;
+    expect(options.title).toBe("编辑 Account ID");
+    for (const input of ["7654321", "7654321-sb1", "7654321_SB2"]) {
+      expect(await options.validateInput(input)).toBeUndefined();
+    }
+    for (const input of ["7654321-sb", "7654321-sb0", "7654321-rp", "7654321-foo"]) {
+      expect(await options.validateInput(input)).toMatch(/1234567.*1234567-sb1/);
+    }
   });
 
   it("requires confirmation before clearing verified credentials on a Client ID edit", async () => {

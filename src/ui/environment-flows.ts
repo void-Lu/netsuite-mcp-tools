@@ -2,10 +2,11 @@ import { join } from "node:path";
 import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { ConnectionProfile, EnvironmentType } from "../domain/types";
-import { inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, validatePublicClientId } from "../net/endpoints";
+import { inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, suggestedAccountIdPrefix, validatePublicClientId } from "../net/endpoints";
 import { ProfileManager, ProfileSummary } from "../services/profile-manager";
 import { readTextIfExists } from "../util/files";
 import { redactIdentifier } from "../util/redaction";
+import { profileDisplayStatus } from "./profile-state";
 import type { NeedsFixReason } from "./commands";
 
 type EnvironmentManagerItem =
@@ -13,16 +14,18 @@ type EnvironmentManagerItem =
   | (vscode.QuickPickItem & { action: "copy" })
   | (vscode.QuickPickItem & { action: "separator" })
   | (vscode.QuickPickItem & { action: "profile"; summary: ProfileSummary });
-type ProfileActionItem = vscode.QuickPickItem & { action: "client" | "account" | "connect" | "delete" };
+type ProfileActionItem = vscode.QuickPickItem & { action: "client" | "account" | "connect" | "reauthorize" | "delete" };
 type ActionChoice = vscode.QuickPickItem & { action: "open" | "reset" | "retry" | "logs" };
 type FollowUpItem = vscode.QuickPickItem & { action: "connect" | "copy" | "later" };
 type EnvironmentTypeItem = vscode.QuickPickItem & { value: EnvironmentType };
 
 export async function runCreateEnvironmentWizard(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
   const profiles = (await manager.listProfiles()).filter(({ environment }) => !isPlaceholderAccountId(environment.accountId));
+  const baseAccountId = profiles.find(({ profile }) => profile.id === manager.getActiveProfileId())?.environment.accountId ?? profiles[0]?.environment.accountId;
   const accountId = await vscode.window.showInputBox({
     title: "新增环境配置（1/3）",
     prompt: "输入 NetSuite Account ID，例如 1234567_SB1",
+    value: baseAccountId ? suggestedAccountIdPrefix(baseAccountId) : "",
     validateInput: (value) => {
       try {
         if (isPlaceholderAccountId(value)) return "请输入真实的 NetSuite Account ID。";
@@ -80,7 +83,7 @@ export async function openEnvironmentManager(manager: ProfileManager, refreshSta
       { label: "", kind: vscode.QuickPickItemKind.Separator, action: "separator" },
       ...profiles.map((summary): EnvironmentManagerItem => ({
         label: `${summary.environment.accountId} · ${summary.environment.environmentType}`,
-        description: `${summary.profile.status} · Client ID ${redactIdentifier(summary.profile.clientId) ?? "未填写"}`,
+        description: `${profileDisplayStatus(summary.profile, manager.isConnected(summary.profile.id))} · Client ID ${redactIdentifier(summary.profile.clientId) ?? "未填写"}`,
         summary,
         action: "profile"
       }))
@@ -103,7 +106,7 @@ export async function promptFillClientIdAndConnect(manager: ProfileManager, prof
   await connectProfile(manager, profile, refreshStatus);
 }
 
-export async function connectProfile(manager: ProfileManager, profile: ConnectionProfile, refreshStatus: () => Promise<void>): Promise<void> {
+export async function connectProfile(manager: ProfileManager, profile: ConnectionProfile, refreshStatus: () => Promise<void>, forceAuthorization = false): Promise<void> {
   const summary = (await manager.listProfiles()).find((item) => item.profile.id === profile.id);
   if (!summary) return;
   if (summary.environment.environmentType === "production") {
@@ -115,15 +118,17 @@ export async function connectProfile(manager: ProfileManager, profile: Connectio
     if (confirmation !== "确认生产环境") return;
   }
   const result = await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: "请在浏览器完成 NetSuite 授权；随后执行零数据 MCP 健康检查…" },
-    () => manager.authorizeAndVerify(profile.id, async (url) => vscode.env.openExternal(vscode.Uri.parse(url)))
+    { location: vscode.ProgressLocation.Notification, title: forceAuthorization ? "请在浏览器重新授权 NetSuite；随后执行零数据 MCP 健康检查…" : "正在恢复或切换 NetSuite 会话…" },
+    () => forceAuthorization
+      ? manager.authorizeAndVerify(profile.id, async (url) => vscode.env.openExternal(vscode.Uri.parse(url)))
+      : manager.connectOrSwitch(profile.id, async (url) => vscode.env.openExternal(vscode.Uri.parse(url)))
   );
   await refreshStatus();
   const failed = result.health.targetResults?.filter((target) => !target.ok) ?? [];
   if (failed.length > 0) {
     void vscode.window.showWarningMessage(`MCP 连接已建立，但以下 SuiteApp 暂不可用：${failed.map((target) => target.targetId).join("、")}。`);
   } else {
-    void vscode.window.showInformationMessage(`MCP 健康检查成功：${result.environment.accountId}。`);
+    void vscode.window.showInformationMessage(`已连接至 ${result.environment.accountId}，MCP 健康检查成功。${forceAuthorization ? "" : "如已配置 Agent MCP，请在客户端刷新或重连。"}`);
   }
 }
 
@@ -179,7 +184,9 @@ async function manageProfile(manager: ProfileManager, summary: ProfileSummary, r
   const choices: ProfileActionItem[] = [
     { label: "填写 / 修改 Public Client ID", action: "client" },
     { label: "编辑 Account ID / 环境类型", action: "account" },
-    { label: profile.status === "verified" ? "重新授权" : "启动连接", action: "connect" },
+    ...(profile.clientId?.trim() && !manager.isConnected(profile.id) ? [{ label: "切换为此连接", action: "connect" as const }] : []),
+    ...(profile.clientId?.trim() ? [{ label: "重新授权（浏览器）", action: "reauthorize" as const }] : []),
+    ...(!profile.clientId?.trim() ? [{ label: "启动连接", action: "connect" as const }] : []),
     { label: "删除此环境配置", action: "delete" }
   ];
   const choice = await vscode.window.showQuickPick(choices, { title: `${summary.environment.accountId} · ${summary.environment.environmentType}` });
@@ -217,6 +224,9 @@ async function manageProfile(manager: ProfileManager, summary: ProfileSummary, r
   } else if (choice.action === "connect") {
     if (!profile.clientId?.trim()) await promptFillClientIdAndConnect(manager, profile, refreshStatus);
     else await connectProfile(manager, profile, refreshStatus);
+    return;
+  } else if (choice.action === "reauthorize") {
+    await connectProfile(manager, profile, refreshStatus, true);
     return;
   } else if (choice.action === "delete") {
     const confirmed = await vscode.window.showWarningMessage(`删除 ${summary.environment.accountId} 环境配置并清除其凭据？`, { modal: true }, "删除");

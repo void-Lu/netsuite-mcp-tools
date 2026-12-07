@@ -2,7 +2,7 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.4.0**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.4.1**。版本变更详见 `CHANGELOG.md`。
 
 > 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration；授权码、PKCE verifier 与 state 仅在当前 VS Code Extension Host 内存中存在。OAuth token 由 VS Code SecretStorage 持久化，不写入项目文件或日志。
 
@@ -35,9 +35,9 @@
 | 已连接 | `NetSuite MCP：已连接` | 弹出操作下拉框 |
 | 需要修复 | `NetSuite MCP：需要修复` | 代理失败可重试；损坏的 environment.json 可手动修复或备份后重置 |
 
-VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`，若内存中无 OAuth token，状态栏仍显示"未连接"而非误报"已连接"。
+已连接时状态栏悬浮提示显示当前 Account ID。多环境工作区可在状态栏菜单选择「切换环境」，优先恢复 SecretStorage 中的授权并静默刷新；只有本机保存的活跃环境会自动续连。环境管理和连接选择列表以 `connected` 标记当前连接，其他已授权环境仍显示 `verified`。
 
-从 v0.3.6 起，VS Code SecretStorage 持久化加密 OAuth 凭据并在重启后尝试续连。断开连接或修改 Account ID / Client ID 会清除对应凭据并要求重新授权。
+VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前代理并保留所有环境凭据；之后可直接免浏览器恢复。修改 Account ID / Client ID 或删除环境时仍会清除对应凭据。新增环境会依据当前连接或已有环境预填 `<base>-sb`，账号校验保持不变。
 
 状态栏看板负责新增、编辑和删除环境配置。它会自动规范化 Account ID、保持环境键和值一致，并在录入 Client ID 时显示精确 Redirect URI。每个工作区最多一个 production 环境；已有 production 时请在管理菜单中编辑。`environment.json` 可随项目共享，日常配置不需要手动编辑；看板末尾保留高级打开入口。
 
@@ -76,9 +76,9 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 
 **Codex CLI**（工作区级）：配置写入 `.codex/config.toml` 的 `[mcp_servers.netsuite-mcp-<workspaceId>]` 表，仅包含 `url` 字段，不会读取或修改用户级 `~/.codex/config.toml`。与其他 Agent 一样，生成时仅新增或更新当前工作区的受托管条目；需要移除历史受托管条目时，请使用 **清理 MCP 配置** 操作。
 
-**Cline**（用户级）：配置写入 `mcpServers.netsuite-mcp`，类型为 `streamableHttp`，URL 是所选 profile 的完整本机 MCP 地址。路径默认为 `~/.cline/data/settings/cline_mcp_settings.json`，可通过 `CLINE_MCP_SETTINGS_PATH` 指定其他 settings 文件。Cline 只有一个全局 NetSuite MCP 条目；每次明确生成都会选择并替换为当前 profile。端口刷新仅更新路径匹配的 profile URL，不会切换到另一个 profile，也不会创建缺失条目。清理只删除通过 loopback 所有权检查的精确 `netsuite-mcp` 键，保留其他条目（包括 `netsuite-mcp-*`）。
+**Cline**（用户级）：配置写入 `mcpServers.netsuite-mcp`，类型为 `streamableHttp`，URL 是所选 profile 的完整本机 MCP 地址。路径默认为 `~/.cline/data/settings/cline_mcp_settings.json`，可通过 `CLINE_MCP_SETTINGS_PATH` 指定其他 settings 文件。Cline 只有一个全局 NetSuite MCP 条目；每次明确生成都会选择并替换为当前 profile。切换环境时，只有现有 URL 的 profile ID 属于当前工作区时才刷新到新连接；不会创建缺失条目，也不会覆盖指向其他工作区的配置。清理只删除通过 loopback 所有权检查的精确 `netsuite-mcp` 键，保留其他条目（包括 `netsuite-mcp-*`）。
 
-**Antigravity**（工作区级）使用 `.agents/mcp_config.json` 中 `mcpServers` 下的固定短键 `netsuite-mcp`，其中 `serverUrl` 指向所选连接的本机 MCP 地址。短名可避免 Antigravity 将 `mcp_<server>_<tool>` 拼出超过 64 字符。生成和端口刷新会把本扩展托管的旧 `netsuite-mcp-<workspaceId>` 条目迁移为该短键，并更新 profile 路径匹配的现有受管条目。Antigravity 不读取项目 `.mcp.json`。生成和清理会保留其他服务器，文件已被 Git 跟踪时会提示原因并保留原文件。
+**Antigravity**（工作区级）使用 `.agents/mcp_config.json` 中 `mcpServers` 下的固定短键 `netsuite-mcp`，其中 `serverUrl` 指向所选连接的本机 MCP 地址。短名可避免 Antigravity 将 `mcp_<server>_<tool>` 拼出超过 64 字符。生成会把本扩展托管的旧 `netsuite-mcp-<workspaceId>` 条目迁移为该短键；切换环境或端口时，只刷新已存在且 URL profile ID 属于当前工作区环境列表的受管项。不会创建缺失条目或改写其他工作区配置。Antigravity 不读取项目 `.mcp.json`。生成和清理会保留其他服务器，文件已被 Git 跟踪时会提示原因并保留原文件。
 
 `environment.json` 只能保存非机密配置和扩展派生的文件元数据，可由管理员随项目共享给其他用户。`allocatedPorts` 会传递已验证工作区使用过的端口，帮助其他用户初始化新工作区时避让。若文件包含 private key、Client Secret、Certificate ID、JWT、token、认证头或其他未知字段，扩展会拒绝加载它。
 
@@ -91,7 +91,7 @@ VS Code 重启后，即使 `environment.json` 中 profile 标记为 `verified`�
 ## 断开连接与重新授权
 
 - **关闭 VS Code**：只停止本机代理并取消未完成的授权。不删除已保存的 Token，也不把已验证档案降为 `registered`。再次打开时，距过期超过 5 分钟的 Token 直接续连，不重新登录、不向 NetSuite 换新 Token。已过期或不足 5 分钟则静默刷新一次；失败才清除凭据，且不弹浏览器。
-- **断开连接**：在已连接状态下，从下拉框选择 **断开连接**。扩展会删除本机凭据库中的 Token、停止本机代理，并将 profile 状态回退为 `registered`。关闭窗口不等于断开。已生成的 MCP 配置不会被自动清理，用户可在后续重新启动连接。
+- **断开连接**：在已连接状态下，从下拉框选择 **断开连接**。扩展会停止当前本机代理并保留所有环境的 SecretStorage 凭据与 `verified` 状态；断开后重启不会自动连接，下次启动时可免浏览器恢复。关闭窗口不等于断开。已生成的 MCP 配置不会被自动清理。
 - **重新授权**：在已连接状态下，从下拉框选择 **重新授权**。扩展会打开浏览器完成新一轮 OAuth 授权；在新的授权完成之前，旧的 token 仍然有效，不会提前清除。
 - 扩展不会自动撤销 NetSuite 远端 Integration 或其已授予的访问权限。
 - **清理 MCP 配置**操作会弹出多选下拉框。VS Code、Claude Code 和 Codex 会扫描对应配置并删除由本扩展托管的 `netsuite-mcp-*` 条目；Cline 只删除通过 loopback 所有权检查的精确 `netsuite-mcp` 键；Antigravity 会删除通过所有权检查的短键 `netsuite-mcp` 以及旧的 `netsuite-mcp-*` 托管条目。其他配置均保留。

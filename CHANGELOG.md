@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.1] - 2026-12-07
+
+### 新增
+
+- **多环境免重认证切换**：按工作区保存当前活跃连接，优先恢复并静默刷新 SecretStorage 凭据；切换时刷新已生成的本机 Agent MCP URL。
+- **连接状态可见**：状态栏提示当前 Account ID，环境列表显示 `connected`；手动断开保留全部凭据和 `verified` 状态。
+- **新增环境账号预填**：根据当前或已有环境预填 `<base>-sb`，继续使用原有 Account ID 校验。
+
+### 安全
+
+- 活跃连接指针保存在本机 workspace state，不写入共享 `environment.json`；代理只允许当前活跃连接路由。
+
 ## [0.4.0] - 2026-12-03
 
 ### 新增

@@ -12,7 +12,7 @@ import { ProfileManager } from "../services/profile-manager";
 import { RedactedLogger } from "../services/redacted-logger";
 import { McpProxy } from "../transport/mcp-proxy";
 import { registerCommands } from "../ui/commands";
-import { openEnvironmentFile, openEnvironmentManager, runCreateEnvironmentWizard } from "../ui/environment-flows";
+import { connectProfile, openEnvironmentFile, openEnvironmentManager, runCreateEnvironmentWizard } from "../ui/environment-flows";
 
 const vscodeWindow = vi.hoisted(() => ({
   createInputBox: vi.fn(),
@@ -20,12 +20,14 @@ const vscodeWindow = vi.hoisted(() => ({
   showInputBox: vi.fn(),
   showQuickPick: vi.fn(),
   showWarningMessage: vi.fn(),
+  withProgress: vi.fn(),
   registerCommand: vi.fn(),
   registeredCommands: new Map<string, () => Promise<void>>()
 }));
 
 vi.mock("vscode", () => ({
   ThemeIcon: class {},
+  ProgressLocation: { Notification: 1 },
   QuickPickItemKind: { Separator: -1 },
   commands: { registerCommand: vscodeWindow.registerCommand },
   window: vscodeWindow
@@ -35,6 +37,7 @@ const roots: string[] = [];
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vscodeWindow.withProgress.mockImplementation(async (_options: unknown, task: () => Promise<unknown>) => task());
   vscodeWindow.registeredCommands.clear();
   vscodeWindow.registerCommand.mockImplementation((id: string, callback: () => Promise<void>) => {
     vscodeWindow.registeredCommands.set(id, callback);
@@ -46,6 +49,55 @@ afterEach(async () => {
 });
 
 describe("environment creation wizard", () => {
+  it("prefills the new Account ID from the first real environment", async () => {
+    const { store, manager } = await workspace();
+    await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox" });
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+
+    await runCreateEnvironmentWizard(manager, vi.fn());
+
+    expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({
+      title: "新增环境配置（1/3）",
+      value: "8030199-sb"
+    }));
+  });
+
+  it("prefers the active environment when prefilling a new Account ID", async () => {
+    const { store, manager } = await workspace();
+    await store.createEnvironment({ accountId: "1111111", environmentType: "production" });
+    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox" });
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+
+    await runCreateEnvironmentWizard(manager, vi.fn());
+
+    expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({ value: "8030199-sb" }));
+  });
+
+  it("leaves the suggested Account ID empty when only a placeholder exists", async () => {
+    const { store, manager } = await workspace();
+    await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+
+    await runCreateEnvironmentWizard(manager, vi.fn());
+
+    expect(vscodeWindow.showInputBox).toHaveBeenCalledWith(expect.objectContaining({ value: "" }));
+  });
+
+  it("keeps the original Account ID validation while allowing the suggested sandbox ID", async () => {
+    const { store, manager } = await workspace();
+    await store.createEnvironment({ accountId: "8030199", environmentType: "production" });
+    vscodeWindow.showInputBox.mockResolvedValueOnce(undefined);
+
+    await runCreateEnvironmentWizard(manager, vi.fn());
+
+    const options = vscodeWindow.showInputBox.mock.calls[0][0] as { validateInput: (value: string) => string | undefined };
+    expect(options.validateInput("8030199-sb")).toBeUndefined();
+    expect(options.validateInput("8030199")).toContain("已存在");
+    expect(options.validateInput("YOUR_NETSUITE_ACCOUNT_ID")).toContain("真实");
+    expect(options.validateInput("8030199/sb")).toContain("格式无效");
+  });
+
   it("keeps invalid Client ID input open and saves a valid ID on Enter even when hide fires immediately", async () => {
     const { store, manager } = await workspace();
     const { input, accept } = clientIdInput();
@@ -97,6 +149,135 @@ describe("environment creation wizard", () => {
 });
 
 describe("environment management flows", () => {
+  it("shows the active connection and offers switch plus browser reauthorization", async () => {
+    const { store, manager } = await workspace();
+    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
+    const other = await store.createEnvironment({ accountId: "8030199-sb2", environmentType: "sandbox", clientId: "other-client" });
+    await store.markVerified(active.profile.id);
+    await store.markVerified(other.profile.id);
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
+    vi.spyOn(manager, "isConnected").mockImplementation((id) => id === active.profile.id);
+    const connect = vi.spyOn(manager, "connectOrSwitch").mockResolvedValue({
+      environment: other.environment,
+      profile: other.profile,
+      health: { accountId: other.environment.accountId, profileId: other.profile.id, initialized: true, listedTools: true }
+    });
+    const calls: Array<unknown[]> = [];
+    vscodeWindow.showQuickPick.mockImplementation(async (...args: unknown[]) => {
+      calls.push(args);
+      const items = args[0] as Array<{ action?: string; summary?: { profile: { id: string } } }>;
+      if (calls.length === 1) return items.find((item) => item.action === "profile" && item.summary?.profile.id === other.profile.id);
+      if (calls.length === 2) return { label: "切换为此连接", action: "connect" };
+      return undefined;
+    });
+
+    await openEnvironmentManager(manager, vi.fn());
+
+    const list = calls[0][0] as Array<{ description?: string; summary?: { profile: { id: string } } }>;
+    expect(list.find((item) => item.summary?.profile.id === active.profile.id)?.description).toContain("connected");
+    expect(list.find((item) => item.summary?.profile.id === other.profile.id)?.description).toContain("verified");
+    const actions = calls[1][0] as Array<{ label: string }>;
+    expect(actions.map(({ label }) => label)).toContain("切换为此连接");
+    expect(actions.map(({ label }) => label)).toContain("重新授权（浏览器）");
+    expect(connect).toHaveBeenCalledWith(other.profile.id, expect.any(Function));
+  });
+
+  it("routes the connected menu reauthorization action to browser authorization", async () => {
+    const { store, manager } = await workspace();
+    const profile = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "client" });
+    const result = { environment: profile.environment, profile: profile.profile, health: { accountId: "8030199-sb1", profileId: profile.profile.id, initialized: true, listedTools: true } };
+    const authorize = vi.spyOn(manager, "authorizeAndVerify").mockResolvedValue(result);
+    vscodeWindow.showQuickPick.mockImplementationOnce(async (items: Array<{ label: string }>) => items.find(({ label }) => label === "重新授权"));
+    const context = { subscriptions: [] as { dispose(): void }[] };
+    registerCommands(context as never, manager, store, undefined as never, vi.fn(), async () => ({ kind: "connected", profiles: await manager.listProfiles(), activeProfileId: profile.profile.id }));
+
+    await vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")?.();
+
+    expect(authorize).toHaveBeenCalledWith(profile.profile.id, expect.any(Function));
+  });
+
+  it("shows all real environments in the switch picker and labels the active one", async () => {
+    const { store, manager } = await workspace();
+    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
+    await store.createEnvironment({ accountId: "8030199", environmentType: "production", clientId: "other-client" });
+    await store.markVerified(active.profile.id);
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
+    vi.spyOn(manager, "isConnected").mockImplementation((id) => id === active.profile.id);
+    const result = { environment: active.environment, profile: active.profile, health: { accountId: "8030199-sb1", profileId: active.profile.id, initialized: true, listedTools: true } };
+    const connect = vi.spyOn(manager, "connectOrSwitch").mockResolvedValue(result);
+    const calls: Array<{ items: Array<{ label: string; description?: string; action?: () => Promise<void>; summary?: { profile: { id: string } } }>; options?: { title?: string } }> = [];
+    vscodeWindow.showQuickPick.mockImplementation(async (items: typeof calls[number]["items"], options: typeof calls[number]["options"]) => {
+      calls.push({ items, options });
+      if (calls.length === 1) return items.find(({ label }) => label === "切换环境");
+      if (calls.length === 2) return items.find(({ summary }) => summary?.profile.id === active.profile.id);
+      return undefined;
+    });
+    const context = { subscriptions: [] as { dispose(): void }[] };
+    registerCommands(context as never, manager, store, undefined as never, vi.fn(), async () => ({ kind: "connected", profiles: await manager.listProfiles(), activeProfileId: active.profile.id }));
+
+    await vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")?.();
+
+    expect(calls[1].options?.title).toBe("选择要启动的 NetSuite 连接");
+    expect(calls[1].items).toHaveLength(2);
+    expect(calls[1].items.find(({ summary }) => summary?.profile.id === active.profile.id)?.description).toContain("connected");
+    expect(connect).toHaveBeenCalledWith(active.profile.id, expect.any(Function));
+  });
+
+  it("shows an informational message instead of switching when only one real environment exists", async () => {
+    const { store, manager } = await workspace();
+    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
+    await store.markVerified(active.profile.id);
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
+    vi.spyOn(manager, "isConnected").mockReturnValue(true);
+    vscodeWindow.showQuickPick.mockImplementationOnce(async (items: Array<{ label: string }>) => items.find(({ label }) => label === "切换环境"));
+    const context = { subscriptions: [] as { dispose(): void }[] };
+    registerCommands(context as never, manager, store, undefined as never, vi.fn(), async () => ({ kind: "connected", profiles: await manager.listProfiles(), activeProfileId: active.profile.id }));
+
+    await vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")?.();
+
+    expect(vscodeWindow.showQuickPick).toHaveBeenCalledOnce();
+    expect(vscodeWindow.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining("当前仅有一个真实"));
+  });
+
+  it("prompts for Client ID when switching to a draft environment", async () => {
+    const { store, manager } = await workspace();
+    const active = await store.createEnvironment({ accountId: "8030199-sb1", environmentType: "sandbox", clientId: "active-client" });
+    const draft = await store.createDraftProfile("8030199-sb2", "sandbox");
+    await store.markVerified(active.profile.id);
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(active.profile.id);
+    vi.spyOn(manager, "isConnected").mockImplementation((id) => id === active.profile.id);
+    const connect = vi.spyOn(manager, "connectOrSwitch").mockResolvedValue({
+      environment: draft.environment,
+      profile: { ...draft.profile, status: "registered", clientId: "draft-client" },
+      health: { accountId: "8030199-sb2", profileId: draft.profile.id, initialized: true, listedTools: true }
+    });
+    vscodeWindow.showQuickPick
+      .mockImplementationOnce((items: Array<{ label: string }>) => Promise.resolve(items.find(({ label }) => label === "切换环境")))
+      .mockImplementationOnce((items: Array<{ summary?: { profile: { id: string } } }>) => Promise.resolve(items.find(({ summary }) => summary?.profile.id === draft.profile.id)));
+    const { input, accept } = clientIdInput();
+    const context = { subscriptions: [] as { dispose(): void }[] };
+    registerCommands(context as never, manager, store, undefined as never, vi.fn(), async () => ({ kind: "connected", profiles: await manager.listProfiles(), activeProfileId: active.profile.id }));
+    const running = vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")?.();
+    await vi.waitFor(() => expect(input.show).toHaveBeenCalledOnce());
+    input.value = "draft-client";
+    accept();
+    await running;
+
+    expect(connect).toHaveBeenCalledWith(draft.profile.id, expect.any(Function));
+  });
+
+  it("keeps production connection behind its modal confirmation", async () => {
+    const { manager } = await workspace();
+    const production = await manager.createEnvironment({ accountId: "8030199", environmentType: "production", clientId: "production-client" });
+    const connect = vi.spyOn(manager, "connectOrSwitch");
+    vscodeWindow.showWarningMessage.mockResolvedValueOnce(undefined);
+
+    await connectProfile(manager, production.profile, vi.fn());
+
+    expect(vscodeWindow.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining("production"), { modal: true }, "确认生产环境");
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("routes startConnection to environment creation when only a placeholder profile exists", async () => {
     const { store, manager } = await workspace();
     await store.createDraftProfile("YOUR_NETSUITE_ACCOUNT_ID", "sandbox");

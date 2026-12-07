@@ -47,6 +47,17 @@ export function isPlaceholderAccountId(value: string): boolean {
     /^your[-_]netsuite[-_]account[-_]id(?:[-_]sb\d+)?$/i.test(value.trim());
 }
 
+export function suggestedAccountIdPrefix(value: string): string {
+  try {
+    const normalized = normalizeAccountId(value);
+    if (isPlaceholderAccountId(normalized)) return "";
+    return `${normalized.replace(/-(?:sb\d+|rp\d*)$/, "")}-sb`;
+  } catch {
+    // A missing prefix is the safe default for placeholders and malformed legacy account IDs.
+    return "";
+  }
+}
+
 export function validatePublicClientId(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";

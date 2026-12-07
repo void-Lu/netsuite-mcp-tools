@@ -5,6 +5,6 @@ import { EXTENSION_VERSION } from "../domain/version";
 
 it("uses the package version at runtime", () => {
   const packageJson: { version: string } = JSON.parse(readFileSync(join(__dirname, "../../package.json"), "utf8"));
-  expect(packageJson.version).toBe("0.4.0");
+  expect(packageJson.version).toBe("0.4.1");
   expect(EXTENSION_VERSION).toBe(packageJson.version);
 });

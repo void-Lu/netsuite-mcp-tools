@@ -4,6 +4,7 @@ import { McpConfigWriter } from "../config/mcp-config-writer";
 import { AgentTarget, NetSuiteMcpError } from "../domain/types";
 import { isPlaceholderAccountId, parseSuiteAppInput } from "../net/endpoints";
 import { ProfileManager, ProfileSummary, SuiteAppCandidate, SuiteAppCandidateSource } from "../services/profile-manager";
+import { profileDisplayStatus } from "./profile-state";
 import { connectProfile, handleNeedsFixClick, openEnvironmentFile, openEnvironmentManager, promptFillClientIdAndConnect, runCreateEnvironmentWizard, showAndCopyRedirectUri } from "./environment-flows";
 
 export type NeedsFixReason =
@@ -13,7 +14,7 @@ export type NeedsFixReason =
 export type BarState =
   | { kind: "needsFix"; reason: NeedsFixReason }
   | { kind: "unconfigured"; hasValidConfig: boolean; profiles: ProfileSummary[] }
-  | { kind: "connected"; profiles: ProfileSummary[] };
+  | { kind: "connected"; profiles: ProfileSummary[]; activeProfileId: string };
 
 interface ProfilePickItem extends vscode.QuickPickItem {
   summary: ProfileSummary;
@@ -102,7 +103,8 @@ async function showActionMenu(
     }
     case "connected": {
       const toolsConfig = await manager.getToolsConfig();
-      items.push({ label: "重新授权", action: () => startConnection(manager, refreshStatus) });
+      items.push({ label: "切换环境", action: () => switchEnvironment(manager, refreshStatus) });
+      items.push({ label: "重新授权", action: () => startConnection(manager, refreshStatus, true) });
       items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, store, configWriter) });
       items.push({ label: "断开连接", action: () => disconnect(manager, refreshStatus) });
       items.push({
@@ -134,7 +136,7 @@ async function showActionMenu(
 }
 
 async function addCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
   if (!selected) return;
   const candidateList = await manager.listSuiteAppCandidates();
   const { toolsMode, candidates } = candidateList;
@@ -258,7 +260,7 @@ async function addSuiteAppsAndNotify(
 }
 
 async function removeCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要移除 tools 的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要移除 tools 的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
   if (!selected) return;
   const config = await manager.getToolsConfig();
   if (config.toolsMode === "all") return;
@@ -276,7 +278,7 @@ async function removeCustomTools(manager: ProfileManager, refreshStatus: () => P
 }
 
 async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要初始化 tools 列表的连接", (summary) => summary.profile.status === "verified" && manager.hasActiveSession(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要初始化 tools 列表的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
   if (!selected) return;
   const confirmation = await vscode.window.showWarningMessage(
     "是否初始化为标准 MCP Tools 列表（com.netsuite.mcpstandardtools）？若当前为全部 tools 模式也将切回标准列表。",
@@ -296,7 +298,7 @@ async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Pr
 // 各操作实现
 // ---------------------------------------------------------------------------
 
-async function startConnection(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
+async function startConnection(manager: ProfileManager, refreshStatus: () => Promise<void>, forceAuthorization = false): Promise<void> {
   const profiles = (await manager.listProfiles()).filter(({ environment }) => !isPlaceholderAccountId(environment.accountId));
   if (profiles.length === 0) {
     await runCreateEnvironmentWizard(manager, refreshStatus);
@@ -310,7 +312,23 @@ async function startConnection(manager: ProfileManager, refreshStatus: () => Pro
     await promptFillClientIdAndConnect(manager, selected.profile, refreshStatus);
     return;
   }
-  await connectProfile(manager, selected.profile, refreshStatus);
+  await connectProfile(manager, selected.profile, refreshStatus, forceAuthorization);
+}
+
+async function switchEnvironment(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
+  const profiles = (await manager.listProfiles()).filter(({ environment }) =>
+    !isPlaceholderAccountId(environment.accountId));
+  if (profiles.length <= 1) {
+    void vscode.window.showInformationMessage(`${profiles.length === 0 ? "当前没有" : "当前仅有一个"}真实 NetSuite 环境可切换；如需刷新授权，请使用「重新授权」。`);
+    return;
+  }
+  const selected = await pickProfile(manager, "选择要启动的 NetSuite 连接", (summary) => profiles.some(({ profile }) => profile.id === summary.profile.id));
+  if (!selected) return;
+  if (!selected.profile.clientId?.trim()) {
+    await promptFillClientIdAndConnect(manager, selected.profile, refreshStatus);
+  } else {
+    await connectProfile(manager, selected.profile, refreshStatus);
+  }
 }
 
 async function generateClientConfig(
@@ -371,7 +389,7 @@ async function pickProfile(
   }
   const items: ProfilePickItem[] = profiles.map((summary) => ({
     label: `${summary.environment.accountId}`,
-    description: `${summary.environment.environmentType} · ${summary.profile.status}`,
+    description: `${summary.environment.environmentType} · ${profileDisplayStatus(summary.profile, manager.isConnected(summary.profile.id))}`,
     detail: summary.profile.clientId?.trim() ? "Public Client ID 已填写" : "尚未填写 Public Client ID",
     summary
   }));

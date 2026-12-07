@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildNetSuiteEndpoints, inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput, parseSuiteAppList, validatePublicClientId } from "../net/endpoints";
+import { buildNetSuiteEndpoints, inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, normalizeSuiteAppId, parseSuiteAppInput, parseSuiteAppList, suggestedAccountIdPrefix, validatePublicClientId } from "../net/endpoints";
 
 describe("NetSuite endpoint construction", () => {
   it("normalizes sandbox account ids without accepting a custom host", () => {
@@ -29,6 +29,18 @@ describe("NetSuite endpoint construction", () => {
     expect(isPlaceholderAccountId("YOUR_PRODUCTION_ACCOUNT_ID")).toBe(true);
     expect(isPlaceholderAccountId("YOUR_NETSUITE_ACCOUNT_ID-sb1")).toBe(true);
     expect(isPlaceholderAccountId("1234567_SB1")).toBe(false);
+  });
+
+  it.each([
+    ["8030199", "8030199-sb"],
+    ["8030199-sb1", "8030199-sb"],
+    ["8030199_SB2", "8030199-sb"],
+    ["8030199-rp", "8030199-sb"],
+    ["8030199-rp3", "8030199-sb"],
+    ["YOUR_NETSUITE_ACCOUNT_ID", ""],
+    ["not an account", ""]
+  ])("suggests an account prefix for %s", (accountId, expected) => {
+    expect(suggestedAccountIdPrefix(accountId)).toBe(expected);
   });
 
   it("validates public client IDs without echoing credential-like input", () => {

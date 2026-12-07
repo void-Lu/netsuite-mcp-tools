@@ -107,6 +107,43 @@ export class OAuthClient {
     }
   }
 
+  public async preserveSessionOnFailure<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
+    const snapshot = await this.exclusive(profileId, async () => ({
+      cached: this.cache.get(profileId),
+      persisted: await this.tokenStore?.get(profileId)
+    })).catch((error: unknown) => {
+      throw new NetSuiteMcpError("token-secret-read-failed", "无法安全保留当前连接凭据，未开始重新授权。", error);
+    });
+    try {
+      return await operation();
+    } catch (error) {
+      try {
+        await this.exclusive(profileId, async () => {
+          try {
+            if (this.tokenStore) {
+              const current = await this.tokenStore.get(profileId);
+              if (current !== snapshot.persisted) {
+                if (snapshot.persisted === undefined) await this.tokenStore.delete(profileId);
+                else await this.tokenStore.set(profileId, snapshot.persisted);
+              }
+            }
+          } finally {
+            this.restoreCachedSession(profileId, snapshot.cached);
+          }
+        });
+      } catch {
+        // Preserve the authorization failure even if SecretStorage rollback also fails.
+        await this.note("token_rollback_failed", profileId);
+      }
+      throw error;
+    }
+  }
+
+  private restoreCachedSession(profileId: string, cached: TokenValue | undefined): void {
+    if (cached) this.cache.set(profileId, cached);
+    else this.cache.delete(profileId);
+  }
+
   public beginAuthorization(profile: ConnectionProfile, endpoints: NetSuiteEndpoints, redirectUri: string): AuthorizationRequest {
     const clientId = requireClientId(profile);
     assertLoopbackRedirectUri(redirectUri);
@@ -326,6 +363,18 @@ export class OAuthClient {
       if (generation === this.currentGeneration(profile.id)) {
         await this.deleteStoredBestEffort(profile.id);
       }
+      return false;
+    }
+  }
+
+  public async refreshSession(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<boolean> {
+    const cached = this.cache.get(profile.id);
+    if (!cached?.refreshToken) return false;
+    try {
+      await this.refreshStored(profile, endpoints, cached.refreshToken);
+      return this.hasActiveSession(profile.id);
+    } catch {
+      // A failed silent refresh is handled by the caller, which may fall back to browser authorization.
       return false;
     }
   }

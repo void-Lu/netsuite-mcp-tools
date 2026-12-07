@@ -111,14 +111,14 @@ export class McpConfigWriter {
     await Promise.all(tasks);
   }
 
-  public async refreshExisting(workspaceId: string, url: string): Promise<void> {
+  public async refreshExisting(workspaceId: string, url: string, profileIds?: readonly string[]): Promise<void> {
     const server: ManagedMcpServer = { name: managedServerName(workspaceId), url };
     await Promise.all([
       this.refreshIfOwned(join(this.workspaceRoot, ".vscode", "mcp.json"), "servers", server),
       this.refreshIfOwned(join(this.workspaceRoot, ".mcp.json"), "mcpServers", server),
       this.refreshCodexIfOwned(server.name, url),
-      this.refreshClineIfOwned(url),
-      this.refreshAntigravityIfOwned(url).catch(() => {
+      this.refreshClineIfOwned(url, profileIds),
+      this.refreshAntigravityIfOwned(url, profileIds).catch(() => {
         // 无法安全刷新 Antigravity 配置时，仍继续刷新其他 Agent。
       })
     ]);
@@ -194,7 +194,8 @@ export class McpConfigWriter {
     }
   }
 
-  private async refreshAntigravityIfOwned(url: string): Promise<void> {
+  private async refreshAntigravityIfOwned(url: string, profileIds?: readonly string[]): Promise<void> {
+    if (profileIds && !isWorkspaceProfileUrl(url, profileIds)) return;
     const path = this.antigravityConfigPath;
     const source = await readMcpConfig(path, "antigravity");
     if (!source) {
@@ -207,7 +208,7 @@ export class McpConfigWriter {
     }
     const shortCurrent = group[ANTIGRAVITY_MCP_SERVER_NAME];
     const shortUrl = ownedServerUrl(shortCurrent, "antigravity");
-    if (shortCurrent !== undefined && !shortUrl) {
+    if (shortCurrent !== undefined && (!shortUrl || !canSwitchProfileUrl(shortUrl, url, profileIds))) {
       return;
     }
     const hasMatchingLegacy = Object.entries(group).some(([name, value]) => {
@@ -215,11 +216,11 @@ export class McpConfigWriter {
         return false;
       }
       const ownedUrl = ownedServerUrl(value, "antigravity");
-      return Boolean(ownedUrl && hasMatchingProfilePath(ownedUrl, url));
+      return Boolean(ownedUrl && canSwitchProfileUrl(ownedUrl, url, profileIds));
     });
     let next = source;
     if (shortUrl) {
-      if (hasMatchingProfilePath(shortUrl, url) && shortUrl !== url) {
+      if (shortUrl !== url && canSwitchProfileUrl(shortUrl, url, profileIds)) {
         next = upsertJsonServer(next, "mcpServers", { name: ANTIGRAVITY_MCP_SERVER_NAME, url }, "antigravity");
       }
       next = removeOwnedLegacyAntigravityNames(next, path, "mcpServers");
@@ -252,7 +253,8 @@ export class McpConfigWriter {
     await atomicWriteFile(path, next.endsWith("\n") ? next : `${next}\n`);
   }
 
-  private async refreshClineIfOwned(url: string): Promise<void> {
+  private async refreshClineIfOwned(url: string, profileIds?: readonly string[]): Promise<void> {
+    if (profileIds && !isWorkspaceProfileUrl(url, profileIds)) return;
     const source = await readTextIfExists(this.clineConfigPath);
     if (!source) {
       return;
@@ -260,7 +262,7 @@ export class McpConfigWriter {
     await this.assertNotTracked(this.clineConfigPath);
     const root = parseJsoncObject(source, this.clineConfigPath);
     const currentUrl = ownedServerUrl(getNestedObject(root, "mcpServers", CLINE_MCP_SERVER_NAME));
-    if (!currentUrl || !hasMatchingProfilePath(currentUrl, url)) {
+    if (!currentUrl || !canSwitchProfileUrl(currentUrl, url, profileIds)) {
       return;
     }
     const next = applyEdits(source, modify(source, ["mcpServers", CLINE_MCP_SERVER_NAME], { type: "streamableHttp", url }, { formattingOptions }));
@@ -464,8 +466,26 @@ function hasMatchingProfilePath(currentUrl: string, incomingUrl: string): boolea
   try {
     return new URL(currentUrl).pathname === new URL(incomingUrl).pathname;
   } catch {
+    // Non-loopback or malformed URLs are outside the workspace's managed profile routes.
     return false;
   }
+}
+
+function isWorkspaceProfileUrl(url: string, profileIds?: readonly string[]): boolean {
+  if (!profileIds) return true;
+  try {
+    const match = /^\/([^/?#]+)\/mcp$/.exec(new URL(url).pathname);
+    return Boolean(match && profileIds.includes(match[1]));
+  } catch {
+    // Invalid or non-loopback URLs cannot be attributed to this workspace.
+    return false;
+  }
+}
+
+function canSwitchProfileUrl(currentUrl: string, incomingUrl: string, profileIds?: readonly string[]): boolean {
+  return profileIds
+    ? isWorkspaceProfileUrl(currentUrl, profileIds) && isWorkspaceProfileUrl(incomingUrl, profileIds)
+    : hasMatchingProfilePath(currentUrl, incomingUrl);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

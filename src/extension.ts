@@ -11,6 +11,8 @@ import { RedactedLogger } from "./services/redacted-logger";
 import { McpProxy } from "./transport/mcp-proxy";
 import { BarState, NeedsFixReason, registerCommands } from "./ui/commands";
 import { NetSuiteMcpError } from "./domain/types";
+import { ActiveProfileState, ActiveProfileStore } from "./services/active-profile-store";
+import { connectedStatusTooltip } from "./ui/profile-state";
 
 let activeManager: ProfileManager | undefined;
 
@@ -31,7 +33,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     logger
   );
   const configWriter = new McpConfigWriter(workspaceRoot);
-  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry(), logger);
+  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry(), logger, new VsCodeActiveProfileStore(context.workspaceState));
   profileManagerRef.current = manager;
   activeManager = manager;
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
@@ -45,10 +47,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return { kind: "needsFix", reason: activationFailure };
     }
     const profiles = await manager.listProfiles();
-    const active = profiles.filter(({ profile }) =>
-      profile.status === "verified" && manager.hasActiveSession(profile.id));
-    if (active.length > 0) {
-      return { kind: "connected", profiles };
+    const activeProfileId = manager.getActiveProfileId();
+    const active = profiles.find(({ profile }) =>
+      profile.id === activeProfileId && profile.status === "verified" && manager.isConnected(profile.id));
+    if (active) {
+      return { kind: "connected", profiles, activeProfileId: active.profile.id };
     }
     const hasValidConfig = profiles.some(({ profile }) => profile.clientId?.trim());
     return { kind: "unconfigured", hasValidConfig, profiles };
@@ -63,7 +66,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         break;
       case "connected":
         statusBar.text = "$(plug) NetSuite MCP：已连接";
-        statusBar.tooltip = "MCP 代理已在本机 loopback 地址运行。";
+        statusBar.tooltip = connectedStatusTooltip(state.profiles.find(({ profile }) => profile.id === state.activeProfileId)?.environment.accountId ?? "未知");
         break;
       case "unconfigured":
         statusBar.text = "$(plug) NetSuite MCP：未连接";
@@ -154,6 +157,18 @@ class VsCodeTokenSecretStore implements TokenSecretStore {
 
   public async delete(profileId: string): Promise<void> {
     await this.secrets.delete(tokenSecretKey(this.workspaceId(), profileId));
+  }
+}
+
+class VsCodeActiveProfileStore implements ActiveProfileStore {
+  public constructor(private readonly workspaceState: vscode.Memento) {}
+
+  public async get(): Promise<ActiveProfileState> {
+    return this.workspaceState.get<ActiveProfileState>("netsuiteMcp.activeProfile", {});
+  }
+
+  public async update(state: ActiveProfileState): Promise<void> {
+    await this.workspaceState.update("netsuiteMcp.activeProfile", state);
   }
 }
 

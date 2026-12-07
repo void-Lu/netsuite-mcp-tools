@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EnvironmentStore } from "../config/environment-store";
 import { McpConfigWriter } from "../config/mcp-config-writer";
 import { buildNetSuiteEndpoints } from "../net/endpoints";
+import { NetSuiteMcpError } from "../domain/types";
 import { OAuthClient, parsePersistedToken, serializePersistedToken, TokenSecretStore } from "../net/oauth-client";
 import { HealthCheckService } from "../services/health-check";
 import { PortManager } from "../services/port-manager";
@@ -279,7 +280,8 @@ describe("workspace port and OAuth-session isolation", () => {
 
     expect(configWriter.refreshExisting).toHaveBeenCalledWith(
       expect.any(String),
-      `http://127.0.0.1:54000/${created.profile.id}/mcp`
+      `http://127.0.0.1:54000/${created.profile.id}/mcp`,
+      [created.profile.id]
     );
   });
 
@@ -327,12 +329,18 @@ describe("workspace port and OAuth-session isolation", () => {
     await store.registerProfile(created.profile.id, "public-client");
     const oauth = fakeOAuth();
     const proxy = fakeProxy();
-    const manager = new ProfileManager(store, oauth, { verify: vi.fn(async () => undefined) } as unknown as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+    const configWriter = { refreshExisting: vi.fn(async () => undefined) } as unknown as McpConfigWriter;
+    const manager = new ProfileManager(store, oauth, { verify: vi.fn(async () => undefined) } as unknown as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy, configWriter);
 
     await manager.authorizeAndVerify(created.profile.id, vi.fn(async () => true));
 
     expect(proxy.start).toHaveBeenCalledWith(53123);
     expect(oauth.authorize).toHaveBeenCalledWith(expect.objectContaining({ id: created.profile.id }), expect.objectContaining({ accountId: "9832121-sb1" }), "http://127.0.0.1:53123/oauth/callback", expect.any(Function));
+    expect(configWriter.refreshExisting).toHaveBeenCalledWith(
+      expect.any(String),
+      `http://127.0.0.1:53123/${created.profile.id}/mcp`,
+      [created.profile.id]
+    );
   });
 
   it("returns a persisted Redirect URI without starting the proxy", async () => {
@@ -399,25 +407,30 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(oauth.hasActiveSession).toHaveBeenCalledWith(profile.profile.id);
   });
 
-  it("disconnects by invalidating tokens, reverting status, and stopping the proxy", async () => {
+  it("disconnects the active session while preserving stored credentials and verified status", async () => {
     const store = new EnvironmentStore(await workspace("disconnect"));
     const created = await store.createDraftProfile("9832121-sb1", "sandbox");
     await store.registerProfile(created.profile.id, "client-id");
     await store.markVerified(created.profile.id);
     const oauth = fakeOAuth();
     const proxy = fakeProxy();
-    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
+    let saved: { activeProfileId?: string; disconnected?: boolean } = {};
+    const activeProfileStore = {
+      get: vi.fn(async () => ({ ...saved })),
+      update: vi.fn(async (state: typeof saved) => { saved = { ...state }; })
+    };
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy, undefined, undefined, undefined, activeProfileStore);
+    await manager.initialize();
 
     await manager.disconnect();
 
-    expect(oauth.deleteStoredToken).toHaveBeenCalledWith(created.profile.id);
-    expect((oauth.deleteStoredToken as unknown as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0])
-      .toBeLessThan((oauth.invalidate as unknown as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]);
-    expect(oauth.invalidate).toHaveBeenCalledWith(created.profile.id);
+    expect(oauth.deleteStoredToken).not.toHaveBeenCalled();
+    expect(oauth.clear).toHaveBeenCalledOnce();
     expect(proxy.stop).toHaveBeenCalledTimes(1);
+    expect(saved).toEqual({ disconnected: true });
     const profile = (await store.findProfile(created.profile.id))?.profile;
-    expect(profile?.status).toBe("registered");
-    expect(profile?.verifiedAt).toBeUndefined();
+    expect(profile?.status).toBe("verified");
+    expect(profile?.verifiedAt).toBeTruthy();
   });
 
   it("does not listen when a verified profile has no recoverable session", async () => {
@@ -448,6 +461,301 @@ describe("workspace port and OAuth-session isolation", () => {
 
     expect(oauth.restorePersistedSession).not.toHaveBeenCalled();
     expect(proxy.start).not.toHaveBeenCalled();
+  });
+
+  it("restores only the workspace's saved active profile", async () => {
+    const store = new EnvironmentStore(await workspace("active-profile-restore"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    const activeProfileStore = {
+      get: vi.fn(async () => ({ activeProfileId: first.profile.id })),
+      update: vi.fn(async () => undefined)
+    };
+    const oauth = fakeOAuth();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, activeProfileStore);
+
+    await manager.initialize();
+
+    expect(oauth.restorePersistedSession).toHaveBeenCalledOnce();
+    expect(oauth.restorePersistedSession).toHaveBeenCalledWith(expect.objectContaining({ id: first.profile.id }), expect.anything());
+    expect(manager.getActiveProfileId()).toBe(first.profile.id);
+    expect(manager.isConnected(first.profile.id)).toBe(true);
+    expect(manager.isConnected(second.profile.id)).toBe(false);
+  });
+
+  it("returns the current active connection without another health check", async () => {
+    const store = new EnvironmentStore(await workspace("already-active"));
+    const profile = await verifiedProfile(store);
+    const secrets = memorySecrets({ [profile.profile.id]: serializePersistedToken({ accessToken: "saved", expiresAt: Date.now() + 600_000, refreshToken: "refresh" }) });
+    const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
+    const health = { verify: vi.fn() } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, memoryActiveProfileState({ activeProfileId: profile.profile.id }));
+    await manager.initialize();
+
+    await manager.connectOrSwitch(profile.profile.id, vi.fn(async () => true));
+
+    expect(health.verify).not.toHaveBeenCalled();
+    expect(manager.isConnected(profile.profile.id)).toBe(true);
+  });
+
+  it("preserves the saved active pointer after a temporary session restore failure", async () => {
+    const store = new EnvironmentStore(await workspace("restore-temporary-failure"));
+    const profile = await verifiedProfile(store);
+    const saved = memoryActiveProfileState({ activeProfileId: profile.profile.id });
+    const oauth = fakeOAuth();
+    vi.spyOn(oauth, "restorePersistedSession").mockResolvedValue(false);
+    const proxy = fakeProxy();
+    const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy, undefined, undefined, undefined, saved);
+
+    await manager.initialize();
+
+    expect(saved.read()).toEqual({ activeProfileId: profile.profile.id });
+    expect(saved.update).not.toHaveBeenCalled();
+    expect(proxy.start).not.toHaveBeenCalled();
+  });
+
+  it("clears a missing or non-verified saved profile without setting the manual disconnect flag", async () => {
+    const store = new EnvironmentStore(await workspace("clear-stale-active-pointer"));
+    const draft = await store.createDraftProfile("9832121-sb1", "sandbox");
+    const saved = memoryActiveProfileState({ activeProfileId: draft.profile.id });
+    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
+
+    await manager.initialize();
+
+    expect(saved.read()).toEqual({ disconnected: false });
+  });
+
+  it("switches to a previously authorized profile without opening the browser", async () => {
+    const store = new EnvironmentStore(await workspace("silent-profile-switch"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    let saved = { activeProfileId: first.profile.id } as { activeProfileId?: string; disconnected?: boolean };
+    const activeProfileStore = {
+      get: vi.fn(async () => ({ ...saved })),
+      update: vi.fn(async (state: typeof saved) => { saved = { ...state }; })
+    };
+    const oauth = fakeOAuth();
+    const health = { verify: vi.fn(async () => ({ accountId: "9832121-sb2", profileId: second.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, activeProfileStore);
+    await manager.initialize();
+    const openBrowser = vi.fn(async () => true);
+
+    await manager.connectOrSwitch(second.profile.id, openBrowser);
+
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(oauth.authorize).not.toHaveBeenCalled();
+    expect(manager.getActiveProfileId()).toBe(second.profile.id);
+    expect(manager.isConnected(first.profile.id)).toBe(false);
+    expect(manager.isConnected(second.profile.id)).toBe(true);
+    expect(saved).toEqual({ activeProfileId: second.profile.id, disconnected: false });
+    await expect(manager.resolveProxyRoute(first.profile.id)).resolves.toBeUndefined();
+    await expect(manager.resolveProxyRoute(second.profile.id)).resolves.toMatchObject({ profile: { id: second.profile.id } });
+  });
+
+  it("silently refreshes an expired target once and keeps the old credential stored", async () => {
+    const store = new EnvironmentStore(await workspace("expired-silent-switch"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    const secrets = memorySecrets({
+      [first.profile.id]: serializePersistedToken({ accessToken: "a", expiresAt: Date.now() + 600_000, refreshToken: "a-refresh" }),
+      [second.profile.id]: serializePersistedToken({ accessToken: "b-old", expiresAt: 0, refreshToken: "b-refresh" })
+    });
+    const saved = memoryActiveProfileState({ activeProfileId: first.profile.id });
+    const fetchImplementation = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ access_token: "b-new", refresh_token: "b-refresh-new", expires_in: 3600 }), { status: 200 }));
+    const oauth = new OAuthClient(fetchImplementation, secrets);
+    const health = { verify: vi.fn(async (profile) => ({ accountId: "9832121-sb2", profileId: profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const configWriter = { refreshExisting: vi.fn(async () => { throw new Error("tracked config"); }) } as unknown as McpConfigWriter;
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, configWriter, undefined, undefined, saved);
+    await manager.initialize();
+    const openBrowser = vi.fn(async () => true);
+
+    await manager.connectOrSwitch(second.profile.id, openBrowser);
+
+    expect(fetchImplementation).toHaveBeenCalledOnce();
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(manager.isConnected(second.profile.id)).toBe(true);
+    expect(manager.isConnected(first.profile.id)).toBe(false);
+    expect(parsePersistedToken(secrets.data.get(first.profile.id) ?? "")?.accessToken).toBe("a");
+    expect(parsePersistedToken(secrets.data.get(second.profile.id) ?? "")?.accessToken).toBe("b-new");
+    expect(configWriter.refreshExisting).toHaveBeenCalledWith(
+      expect.any(String),
+      `http://127.0.0.1:53123/${second.profile.id}/mcp`,
+      [first.profile.id, second.profile.id]
+    );
+    expect(manager.getActiveProfileId()).toBe(second.profile.id);
+  });
+
+  it("refreshes once and retries only an MCP-stage 401", async () => {
+    const store = new EnvironmentStore(await workspace("mcp-401-switch"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    const secrets = memorySecrets({
+      [first.profile.id]: serializePersistedToken({ accessToken: "a", expiresAt: Date.now() + 600_000, refreshToken: "a-refresh" }),
+      [second.profile.id]: serializePersistedToken({ accessToken: "b", expiresAt: Date.now() + 600_000, refreshToken: "b-refresh" })
+    });
+    const fetchImplementation = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ access_token: "b-refreshed", refresh_token: "b-refresh-2", expires_in: 3600 }), { status: 200 }));
+    const oauth = new OAuthClient(fetchImplementation, secrets);
+    const refresh = vi.spyOn(oauth, "refreshSession");
+    const health = { verify: vi.fn()
+      .mockRejectedValueOnce(new NetSuiteMcpError("mcp-health-rejected", "unauthorized", undefined, 401))
+      .mockResolvedValueOnce({ accountId: "9832121-sb2", profileId: second.profile.id, initialized: true, listedTools: true }) } as unknown as HealthCheckService;
+    const saved = memoryActiveProfileState({ activeProfileId: first.profile.id });
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
+    await manager.initialize();
+    const openBrowser = vi.fn(async () => true);
+
+    await manager.connectOrSwitch(second.profile.id, openBrowser);
+
+    expect(health.verify).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(fetchImplementation).toHaveBeenCalledOnce();
+    expect(openBrowser).not.toHaveBeenCalled();
+  });
+
+  it("does not retry a token-stage 401 as an MCP-stage 401", async () => {
+    const store = new EnvironmentStore(await workspace("token-401-switch"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    const secrets = memorySecrets({
+      [first.profile.id]: serializePersistedToken({ accessToken: "a", expiresAt: Date.now() + 600_000, refreshToken: "a-refresh" }),
+      [second.profile.id]: serializePersistedToken({ accessToken: "b", expiresAt: Date.now() + 600_000, refreshToken: "b-refresh" })
+    });
+    const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
+    const refresh = vi.spyOn(oauth, "refreshSession");
+    const health = { verify: vi.fn(async () => { throw new NetSuiteMcpError("token-request-rejected", "token rejected", undefined, 401); }) } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, memoryActiveProfileState({ activeProfileId: first.profile.id }));
+    await manager.initialize();
+    const openBrowser = vi.fn(async () => true);
+
+    await expect(manager.connectOrSwitch(second.profile.id, openBrowser)).rejects.toMatchObject({ code: "token-request-rejected" });
+    expect(refresh).not.toHaveBeenCalled();
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(manager.isConnected(first.profile.id)).toBe(true);
+  });
+
+  it.each(["refresh failure", "retry failure"] as const)("falls back to browser after %s without losing connection A", async (failurePoint) => {
+    const store = new EnvironmentStore(await workspace("switch-fallback"));
+    const first = await verifiedProfile(store);
+    const second = await store.createDraftProfile("9832121-sb2", "sandbox");
+    await store.registerProfile(second.profile.id, "client-id");
+    await store.markVerified(second.profile.id);
+    const secrets = memorySecrets({
+      [first.profile.id]: serializePersistedToken({ accessToken: "a", expiresAt: Date.now() + 600_000, refreshToken: "a-refresh" }),
+      [second.profile.id]: serializePersistedToken({ accessToken: "b", expiresAt: Date.now() + 600_000, refreshToken: "b-refresh" })
+    });
+    const fetchImplementation = vi.fn<typeof fetch>(async () => failurePoint === "refresh failure"
+      ? new Response("unauthorized", { status: 401 })
+      : new Response(JSON.stringify({ access_token: "b-refreshed", refresh_token: "b-refresh-2", expires_in: 3600 }), { status: 200 }));
+    const oauth = new OAuthClient(fetchImplementation, secrets);
+    const health = { verify: vi.fn()
+      .mockRejectedValueOnce(new NetSuiteMcpError("mcp-health-rejected", "unauthorized", undefined, 401))
+      .mockImplementation(async () => { throw new NetSuiteMcpError("mcp-health-rejected", "unauthorized", undefined, 401); }) } as unknown as HealthCheckService;
+    const saved = memoryActiveProfileState({ activeProfileId: first.profile.id });
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
+    await manager.initialize();
+    const openBrowser = vi.fn(async () => false);
+
+    await expect(manager.connectOrSwitch(second.profile.id, openBrowser)).rejects.toMatchObject({ code: "authorization-browser-not-opened" });
+
+    expect(openBrowser).toHaveBeenCalledOnce();
+    expect(health.verify).toHaveBeenCalledTimes(failurePoint === "retry failure" ? 2 : 1);
+    expect(manager.getActiveProfileId()).toBe(first.profile.id);
+    expect(manager.isConnected(first.profile.id)).toBe(true);
+    await expect(manager.resolveProxyRoute(first.profile.id)).resolves.toMatchObject({ profile: { id: first.profile.id } });
+    expect(parsePersistedToken(secrets.data.get(first.profile.id) ?? "")?.accessToken).toBe("a");
+  });
+
+  it("rolls back changed SecretStorage and cache values after failed authorization verification", async () => {
+    const store = new EnvironmentStore(await workspace("authorization-rollback"));
+    const profile = await verifiedProfile(store);
+    const oldToken = serializePersistedToken({ accessToken: "old-access", expiresAt: Date.now() + 600_000, refreshToken: "old-refresh" });
+    const secrets = memorySecrets({ [profile.profile.id]: oldToken });
+    const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
+    await oauth.restorePersistedSession(profile.profile, buildNetSuiteEndpoints("9832121-sb1"));
+    const failure = new Error("health failed");
+
+    await expect(oauth.preserveSessionOnFailure(profile.profile.id, async () => {
+      await secrets.set(profile.profile.id, serializePersistedToken({ accessToken: "new-access", expiresAt: Date.now() + 600_000, refreshToken: "new-refresh" }));
+      throw failure;
+    })).rejects.toBe(failure);
+
+    expect(secrets.data.get(profile.profile.id)).toBe(oldToken);
+    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("9832121-sb1"))).resolves.toBe("old-access");
+    const write = vi.spyOn(secrets, "set");
+    const remove = vi.spyOn(secrets, "delete");
+    await expect(oauth.preserveSessionOnFailure(profile.profile.id, async () => { throw failure; })).rejects.toBe(failure);
+    expect(write).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("restores the original credentials when authorizeAndVerify fails its MCP health check", async () => {
+    const store = new EnvironmentStore(await workspace("authorize-and-verify-rollback"));
+    const profile = await verifiedProfile(store);
+    const original = serializePersistedToken({ accessToken: "old-access", expiresAt: Date.now() + 600_000, refreshToken: "old-refresh" });
+    const secrets = memorySecrets({ [profile.profile.id]: original });
+    const fetchImplementation = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+      access_token: "new-access",
+      refresh_token: "new-refresh",
+      expires_in: 3600
+    }), { status: 200 }));
+    const oauth = new OAuthClient(fetchImplementation, secrets);
+    const saved = memoryActiveProfileState({ activeProfileId: profile.profile.id });
+    const health = { verify: vi.fn(async () => { throw new Error("health failed"); }) } as unknown as HealthCheckService;
+    const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
+    await manager.initialize();
+    const openBrowser = vi.fn(async (authorizationUrl: string) => {
+      const state = new URL(authorizationUrl).searchParams.get("state");
+      expect(state).toBeTruthy();
+      await oauth.completeAuthorizationCallback(new URL(`http://127.0.0.1:53123/oauth/callback?state=${encodeURIComponent(state ?? "")}&code=test-code`));
+      return true;
+    });
+
+    await expect(manager.authorizeAndVerify(profile.profile.id, openBrowser)).rejects.toThrow("health failed");
+
+    expect(openBrowser).toHaveBeenCalledOnce();
+    expect(fetchImplementation).toHaveBeenCalledOnce();
+    expect(secrets.data.get(profile.profile.id)).toBe(original);
+    await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("9832121-sb1"))).resolves.toBe("old-access");
+    expect(manager.getActiveProfileId()).toBe(profile.profile.id);
+    await expect(manager.resolveProxyRoute(profile.profile.id)).resolves.toMatchObject({ profile: { id: profile.profile.id } });
+  });
+
+  it("does not auto-connect after disconnect, then reconnects silently from the retained credential", async () => {
+    const store = new EnvironmentStore(await workspace("disconnect-restart"));
+    const profile = await verifiedProfile(store);
+    const secrets = memorySecrets({ [profile.profile.id]: serializePersistedToken({ accessToken: "saved", expiresAt: Date.now() + 600_000, refreshToken: "refresh" }) });
+    const saved = memoryActiveProfileState();
+    const fetchImplementation = vi.fn<typeof fetch>();
+    const oauth = new OAuthClient(fetchImplementation, secrets);
+    const health = { verify: vi.fn(async () => ({ accountId: "9832121-sb1", profileId: profile.profile.id, initialized: true, listedTools: true })) } as unknown as HealthCheckService;
+    const firstProxy = fakeProxy();
+    const firstManager = new ProfileManager(store, oauth, health, fakePortManager(), firstProxy as unknown as McpProxy, undefined, undefined, undefined, saved);
+    await firstManager.initialize();
+    await firstManager.disconnect();
+
+    const restartedProxy = fakeProxy();
+    const restarted = new ProfileManager(store, oauth, health, fakePortManager(), restartedProxy as unknown as McpProxy, undefined, undefined, undefined, saved);
+    await restarted.initialize();
+    expect(restartedProxy.start).not.toHaveBeenCalled();
+    expect(oauth.hasActiveSession(profile.profile.id)).toBe(false);
+    const openBrowser = vi.fn(async () => true);
+
+    await restarted.connectOrSwitch(profile.profile.id, openBrowser);
+
+    expect(openBrowser).not.toHaveBeenCalled();
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    expect(restarted.isConnected(profile.profile.id)).toBe(true);
+    expect(secrets.data.has(profile.profile.id)).toBe(true);
   });
 
   it("resumes an unexpired verified session without a token request", async () => {
@@ -482,7 +790,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect((await store.findProfile(created.profile.id))?.profile.status).toBe("verified");
   });
 
-  it("refreshes one expired profile without failing activation of another", async () => {
+  it("resumes only the newest verified profile and leaves other credentials untouched", async () => {
     const store = new EnvironmentStore(await workspace("mixed-resume"));
     const expired = await verifiedProfile(store);
     const current = await verifiedProfile(store);
@@ -508,10 +816,11 @@ describe("workspace port and OAuth-session isolation", () => {
 
     await manager.initialize();
 
-    expect(fetchImplementation).toHaveBeenCalledTimes(1);
-    expect(secrets.data.has(expired.profile.id)).toBe(false);
+    expect(fetchImplementation).not.toHaveBeenCalled();
+    expect(secrets.data.has(expired.profile.id)).toBe(true);
     expect(secrets.data.has(current.profile.id)).toBe(true);
     expect(proxy.start).toHaveBeenCalledTimes(1);
+    expect(manager.getActiveProfileId()).toBe(current.profile.id);
     expect((await store.findProfile(expired.profile.id))?.profile.status).toBe("verified");
   });
 
@@ -555,7 +864,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(log).toContain("token_persist_failed");
   });
 
-  it("does not downgrade or stop the proxy when secret deletion fails", async () => {
+  it("disconnects without deleting secrets even when secret deletion would fail", async () => {
     const store = new EnvironmentStore(await workspace("disconnect-locked"));
     const created = await verifiedProfile(store);
     const oauth = fakeOAuth();
@@ -563,10 +872,11 @@ describe("workspace port and OAuth-session isolation", () => {
     const proxy = fakeProxy();
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
 
-    await expect(manager.disconnect()).rejects.toThrow("secret-locked");
+    await manager.disconnect();
 
-    expect(oauth.invalidate).not.toHaveBeenCalled();
-    expect(proxy.stop).not.toHaveBeenCalled();
+    expect(oauth.deleteStoredToken).not.toHaveBeenCalled();
+    expect(oauth.clear).toHaveBeenCalledOnce();
+    expect(proxy.stop).toHaveBeenCalledOnce();
     expect((await store.findProfile(created.profile.id))?.profile.status).toBe("verified");
   });
 
@@ -734,7 +1044,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(await store.findProfile(created.profile.id)).toBeUndefined();
   });
 
-  it("clears a secret left on a registered profile and does not touch another profile when removing one", async () => {
+  it("disconnects without changing secrets or persistent profile statuses", async () => {
     const store = new EnvironmentStore(await workspace("registered-secret"));
     const registered = await store.createDraftProfile("9832121-sb1", "sandbox");
     await store.registerProfile(registered.profile.id, "client-id");
@@ -753,10 +1063,10 @@ describe("workspace port and OAuth-session isolation", () => {
 
     await manager.disconnect();
 
-    expect(secrets.data.has(registered.profile.id)).toBe(false);
-    expect(secrets.data.has(other.profile.id)).toBe(false);
+    expect(secrets.data.has(registered.profile.id)).toBe(true);
+    expect(secrets.data.has(other.profile.id)).toBe(true);
     expect((await store.findProfile(registered.profile.id))?.profile.status).toBe("registered");
-    expect((await store.findProfile(other.profile.id))?.profile.status).toBe("registered");
+    expect((await store.findProfile(other.profile.id))?.profile.status).toBe("verified");
   });
 
   it("removes one profile secret without clearing another", async () => {
@@ -782,7 +1092,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect((await store.findProfile(other.profile.id))?.profile.status).toBe("verified");
   });
 
-  it("keeps a usable session when disconnect cannot delete the secret", async () => {
+  it("clears the active session while preserving its SecretStorage value on disconnect", async () => {
     const store = new EnvironmentStore(await workspace("disconnect-session"));
     const created = await verifiedProfile(store);
     const secrets = memorySecrets({
@@ -798,12 +1108,12 @@ describe("workspace port and OAuth-session isolation", () => {
     const proxy = fakeProxy();
     const manager = new ProfileManager(store, oauth, {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
 
-    await expect(manager.disconnect()).rejects.toThrow("secret-locked");
+    await manager.disconnect();
 
-    expect(oauth.hasActiveSession(created.profile.id)).toBe(true);
+    expect(oauth.hasActiveSession(created.profile.id)).toBe(false);
     expect(parsePersistedToken(secrets.data.get(created.profile.id) ?? "")?.accessToken).toBe("still-usable");
     expect((await store.findProfile(created.profile.id))?.profile.status).toBe("verified");
-    expect(proxy.stop).not.toHaveBeenCalled();
+    expect(proxy.stop).toHaveBeenCalledOnce();
   });
 
   it("does not persist a token exchange that finishes after stop", async () => {
@@ -875,10 +1185,11 @@ function fakeRegistry(ports: readonly number[] = []): AllocatedPortRegistry & {
 function fakeOAuth(session = true): OAuthClient {
   return {
     authorize: vi.fn(async () => ({ accessToken: "not-logged", httpStatus: 200 })),
+    preserveSessionOnFailure: vi.fn(async (_profileId: string, operation: () => Promise<unknown>) => operation()),
     invalidate: vi.fn(),
     clear: vi.fn(),
     deleteStoredToken: vi.fn(async () => undefined),
-    restorePersistedSession: vi.fn(async () => undefined),
+    restorePersistedSession: vi.fn(async () => session),
     hasPendingAuthorizations: vi.fn(() => false),
     hasActiveSession: vi.fn(() => session)
   } as unknown as OAuthClient;
@@ -901,6 +1212,15 @@ function memorySecrets(initial: Record<string, string> = {}): TokenSecretStore &
   };
 }
 
+function memoryActiveProfileState(initial: { activeProfileId?: string; disconnected?: boolean } = {}) {
+  let state = { ...initial };
+  return {
+    get: vi.fn(async () => ({ ...state })),
+    update: vi.fn(async (next: typeof state) => { state = { ...next }; }),
+    read: () => ({ ...state })
+  };
+}
+
 function fakeProxy(): {
   isListening: ReturnType<typeof vi.fn>;
   start: ReturnType<typeof vi.fn>;
@@ -909,11 +1229,13 @@ function fakeProxy(): {
   getAuthorizationCallbackUrl: ReturnType<typeof vi.fn>;
   invalidateToolsConfig: ReturnType<typeof vi.fn>;
 } {
+  let listening = false;
+  let port: number | undefined;
   return {
-    isListening: vi.fn(() => false),
-    start: vi.fn(async () => 53123),
-    stop: vi.fn(async () => undefined),
-    getUrl: vi.fn(() => undefined),
+    isListening: vi.fn(() => listening),
+    start: vi.fn(async (nextPort: number) => { port = nextPort; listening = true; return nextPort; }),
+    stop: vi.fn(async () => { listening = false; }),
+    getUrl: vi.fn((profileId: string) => port ? `http://127.0.0.1:${port}/${profileId}/mcp` : undefined),
     getAuthorizationCallbackUrl: vi.fn(() => "http://127.0.0.1:53123/oauth/callback"),
     invalidateToolsConfig: vi.fn()
   };

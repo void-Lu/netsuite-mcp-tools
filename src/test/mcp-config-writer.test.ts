@@ -79,6 +79,20 @@ describe("McpConfigWriter", () => {
     await expect(readFile(clinePath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("switches an existing Cline entry only when its profile belongs to this workspace", async () => {
+    const { root, codexPath } = await workspace();
+    const clinePath = join(root, "cline-settings.json");
+    const writer = new McpConfigWriter(root, codexPath, clinePath);
+    await writer.install(["cline"], "switch-ws", "http://127.0.0.1:51234/profile-a/mcp");
+    await writer.refreshExisting("switch-ws", "http://127.0.0.1:54321/profile-b/mcp", ["profile-a", "profile-b"]);
+    expect(JSON.parse(await readFile(clinePath, "utf8")).mcpServers[CLINE_MCP_SERVER_NAME].url)
+      .toBe("http://127.0.0.1:54321/profile-b/mcp");
+
+    await writer.refreshExisting("switch-ws", "http://127.0.0.1:55555/profile-c/mcp", ["profile-b"]);
+    expect(JSON.parse(await readFile(clinePath, "utf8")).mcpServers[CLINE_MCP_SERVER_NAME].url)
+      .toBe("http://127.0.0.1:54321/profile-b/mcp");
+  });
+
   it("cleans only the owned exact Cline key and leaves it alone for other targets", async () => {
     const { root, codexPath } = await workspace();
     const clinePath = join(root, "cline-settings.json");
@@ -228,6 +242,18 @@ describe("McpConfigWriter Antigravity", () => {
     const writer = new McpConfigWriter(root, codexPath, clinePath);
     return { root, path, writer };
   }
+
+  it("switches an existing Antigravity entry only when its profile belongs to this workspace", async () => {
+    const { path, writer } = await antigravityWorkspace();
+    await writer.install(["antigravity"], workspaceId, "http://127.0.0.1:51234/profile-a/mcp");
+    await writer.refreshExisting(workspaceId, "http://127.0.0.1:54321/profile-b/mcp", ["profile-a", "profile-b"]);
+    expect(JSON.parse(await readFile(path, "utf8")).mcpServers[name].serverUrl)
+      .toBe("http://127.0.0.1:54321/profile-b/mcp");
+
+    const beforeOtherWorkspace = await readFile(path, "utf8");
+    await writer.refreshExisting(workspaceId, "http://127.0.0.1:55555/profile-c/mcp", ["profile-c"]);
+    expect(await readFile(path, "utf8")).toBe(beforeOtherWorkspace);
+  });
 
   it("creates only the selected workspace config and adds a Git ignore rule to an existing workspace", async () => {
     const { root, path, writer } = await antigravityWorkspace();

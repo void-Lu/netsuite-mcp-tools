@@ -10,10 +10,23 @@
 
 在本机安装 Node.js 22 或 24（默认位置 `%ProgramFiles%\nodejs\node.exe`）并保留 Windows PowerShell 5.1。先停止旧代理，再用 `npm install -g ./netsuite-mcp-tools-0.5.0.tgz` 安装配套内部包，使用默认前缀 `%APPDATA%\npm`。构建内部包可执行 `npm run compile` 和 `npm pack`。插件仅从上述固定位置启动后台，请使用受信任的本地单文件夹。旧版 SecretStorage 不导出，首次连接需重新授权。升级或回退前执行 `stop`。
 
-在工作区运行以下命令，或追加 `--workspace "C:\项目目录"`。先通过插件创建档案并登记精确的回调地址。CLI 使用 profiles 输出的档案 ID，启动或切换前核实目标账号及环境。
+在工作区运行以下命令，或追加 `--workspace "C:\项目目录"`。无需打开 VS Code。CLI 使用 profiles 输出的档案 ID，启动或切换前核实目标账号及环境。
+
+以下命令按需单独执行。create 的 --type 可选 sandbox 或 production，可省略 --client-id。只填公开 Client ID，切勿传入密钥或 token。将 redirect-uri 输出精确登记后再用 authorize 重新授权并连接。update 可修改 --account、--type 或 --client-id，默认只预览，追加 --yes 应用；更换账号或 Client ID 会清除凭据并断开该档案。add、remove 和 install 需要当前连接。install 更新无凭据配置，clean 清理受管条目，--client 支持 copilot、claude、codex、cline、antigravity 或 all（全部）。
 
 ```powershell
+netsuite-mcp create --account 1234567_SB1 --type sandbox --client-id PUBLIC_ID
+netsuite-mcp redirect-uri
 netsuite-mcp profiles
+netsuite-mcp update --profile <ID> --client-id NEW_PUBLIC_ID
+netsuite-mcp update --profile <ID> --client-id NEW_PUBLIC_ID --yes
+netsuite-mcp authorize --profile <ID>
+netsuite-mcp tools
+netsuite-mcp candidates
+netsuite-mcp add --profile <ID> --apps com.example.one,com.example.two
+netsuite-mcp remove --profile <ID> --apps com.example.two
+netsuite-mcp install --profile <ID> --client copilot
+netsuite-mcp clean --client copilot
 netsuite-mcp start --profile <ID>
 netsuite-mcp status
 netsuite-mcp switch --profile <ID>
@@ -21,6 +34,8 @@ netsuite-mcp preview --profile <ID>
 netsuite-mcp disconnect
 netsuite-mcp stop
 ```
+
+删除档案及凭据用 netsuite-mcp delete --profile ID --yes。仅在 environment.json 损坏时运行 netsuite-mcp backup-reset --yes 备份并重置。
 
 查询不会登录。重复启动同一档案复用连接。切换目标验证成功后更新已有受管 URL，请让 Agent 重连。`preview` 只读，`all` 启用全部工具，`reset` 恢复默认工具，均需指定当前档案。后台以当前 Windows 用户和工作区区分，配置与 DPAPI 密文保存在 `%LOCALAPPDATA%\NetSuiteMcp`。手动断开保留凭据并关闭 HTTP，stop 同时退出后台。注销、重启或崩溃后需显式启动。网络故障保留凭据，明确撤销后请重新登录，密文更新失败时当前会话仍可用，重启需登录。
 

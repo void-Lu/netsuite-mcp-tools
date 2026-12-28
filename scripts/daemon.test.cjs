@@ -13,11 +13,19 @@ const { WindowsSecrets, History } = require("../out/windows");
 const { EnvironmentStore } = require("../out/config/environment-store");
 
 test("usage errors write only stderr and exit with code 2", async () => {
-  const missingProfile = ["start", "switch", "preview", "all", "reset"].map(action => [action, "--workspace", __filename]);
-  for (const args of [[], ["--help"], ["--unknown"], ["start"], ...missingProfile]) {
+  const missingProfile = ["start", "switch", "preview", "all", "reset", "authorize", "update", "delete", "add", "remove", "install"].map(action => [action, "--workspace", __filename]);
+  for (const args of [[], ["--help"], ["--unknown"], ["start"], ...missingProfile, ...[
+    ["create"], ["create","--account","bad!","--type","sandbox"], ["create","--account","123","--type","test"],
+    ["update","--profile","p"], ["update","--profile","p","--client-id","Bearer private-sample"],
+    ["delete","--profile","p"], ["backup-reset"], ["tools","--yes"], ["candidates","--profile","p"],
+    ["redirect-uri","--client","all"], ["clean"], ["clean","--client","constructor"],
+    ["install","--profile","p","--client","invalid"], ["add","--profile","p","--apps","bad"],
+    ["remove","--profile","p"], ["start","--profile","a","--profile","b"]
+  ].map(args => [...args,"--workspace",__filename])]) {
     await assert.rejects(promisify(execFile)(process.execPath, ["out/cli.js", ...args]), error => {
       assert.equal(error.code, 2);
       assert.equal(error.stdout, "");
+      assert.doesNotMatch(error.stderr, /private-sample/);
       assert.match(error.stderr, /netsuite-mcp status/);
       return true;
     });
@@ -136,6 +144,15 @@ test("Windows daemon, independent clients and protected storage", {
   assert.equal((await store.reload()).listener.port,port);
   blocked.close();
   await once(blocked,"close");
+  const created = await cli("create","--account","1234567_SB4","--type","sandbox","--client-id","public-example");
+  assert.equal(created.redirectUri,(await cli("redirect-uri")).redirectUri);
+  assert.match(created.redirectUri,/\/oauth\/callback$/);
+  const edit = ["update","--profile",created.id,"--client-id","replacement"];
+  assert.equal((await cli(...edit)).willInvalidateCredentials,true);
+  assert.equal((await store.reload()).environments["1234567-sb4"].profiles[0].clientId,"public-example");
+  assert.equal((await cli(...edit,"--yes")).credentialsInvalidated,true);
+  await cli("delete","--profile",created.id,"--yes");
+  assert.equal((await store.reload()).environments["1234567-sb4"],undefined);
   await Promise.all([client.request("start",a),other.request("start",a)]);
   const status = await cli("status");
   assert.equal(status.active,a);
@@ -159,10 +176,18 @@ test("Windows daemon, independent clients and protected storage", {
   await assert.rejects(client.request("switch",c));
   assert.equal((await client.status()).active,a);
   assert.equal((await fetch(status.url, { headers:{ origin:"https://bad.invalid" }})).status,403);
-  await client.request("install",a,["vscode"]);
+  assert.deepEqual((await cli("add","--profile",a,"--apps","com.example.extra")).added,["com.example.extra"]);
+  assert.ok((await cli("tools")).suiteApps.includes("com.example.extra"));
+  assert.ok((await cli("candidates")).candidates.some(item => item.id === "com.example.extra"));
+  assert.deepEqual((await cli("remove","--profile",a,"--apps","com.example.extra")).removed,["com.example.extra"]);
+  await cli("install","--profile",a,"--client","copilot");
   const config = join(root, ".vscode", "mcp.json");
   assert.ok((await readFile(config,"utf8")).includes(status.url));
   const original = await readFile(config,"utf8");
+  assert.doesNotMatch(original,/private-sample|private-refresh|fake-code/);
+  await cli("clean","--client","copilot");
+  assert.ok(!(await readFile(config,"utf8")).includes(status.url));
+  await cli("install","--profile",a,"--client","copilot");
   await writeFile(config,original.replace(status.url,"https://external.invalid/mcp"));
   await assert.rejects(client.request("install",a,["vscode"]), {code:"mcp-name-conflict",message:/其他工具/});
   await writeFile(config,original);
@@ -193,6 +218,9 @@ test("Windows daemon, independent clients and protected storage", {
   await store.save();
   await cli("start","--profile",b);
   assert.equal((await readFile(join(root,"calls"),"utf8")).split("exchange").length - 1, 1);
+  const authorized = await cli("authorize","--profile",b);
+  assert.equal(authorized.active,b);
+  assert.doesNotMatch(JSON.stringify(authorized),/private-sample|private-refresh|fake-code/);
   await store.setListenerPort(port === 65535 ? port-1 : port+1);
   await delay(900);
   assert.equal((await other.status()).listening,false);
@@ -209,7 +237,7 @@ test("Windows daemon, independent clients and protected storage", {
   await writeFile(store.paths.environmentFile,"{broken");
   await delay(600);
   await assert.rejects(client.status(), {code:"invalid-environment-json",message:/有效 JSON/});
-  await client.request("backupAndResetCorruptedEnvironment");
+  assert.ok((await cli("backup-reset","--yes")).backupPath);
   assert.equal((await other.status()).state,"disconnected");
   const beforeStop = (await client.status()).pid;
   await cli("stop");

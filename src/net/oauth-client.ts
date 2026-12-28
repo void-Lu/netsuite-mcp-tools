@@ -109,7 +109,9 @@ export class OAuthClient {
 
   public async preserveSessionOnFailure<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
     const snapshot = await this.exclusive(profileId, async () => ({
+      generation: this.currentGeneration(profileId),
       cached: this.cache.get(profileId),
+      unsaved: this.unsaved.has(profileId),
       persisted: await this.tokenStore?.get(profileId)
     })).catch((error: unknown) => {
       throw new NetSuiteMcpError("token-secret-read-failed", "无法安全保留当前连接凭据，未开始重新授权。", error);
@@ -127,12 +129,13 @@ export class OAuthClient {
                 else await this.tokenStore.set(profileId, snapshot.persisted);
               }
             }
+            if (!snapshot.unsaved) this.unsaved.delete(profileId);
           } finally {
-            this.restoreCachedSession(profileId, snapshot.cached);
+            if (snapshot.generation === this.currentGeneration(profileId)) this.restoreCachedSession(profileId, snapshot.cached);
           }
         });
       } catch {
-        // Preserve the authorization failure even if SecretStorage rollback also fails.
+        // Preserve the authorization failure even if credential rollback also fails.
         await this.note("token_rollback_failed", profileId);
       }
       throw error;
@@ -216,7 +219,7 @@ export class OAuthClient {
     }
     const pending = this.pendingAuthorizations.get(state);
     if (!pending || pending.handling) {
-      return { statusCode: 400, message: "OAuth 授权已过期、无效或已完成。请返回 VS Code 重新开始。" };
+      return { statusCode: 400, message: "OAuth 授权已过期、无效或已完成。请返回启动连接的客户端重新开始。" };
     }
     pending.handling = true;
 
@@ -225,24 +228,24 @@ export class OAuthClient {
         "authorization-denied",
         "NetSuite 未授予授权。请检查 Integration、Role 和 AI Connector 权限后重试。"
       ));
-      return { statusCode: 400, message: "NetSuite 未授予授权。可关闭此页面并返回 VS Code。" };
+      return { statusCode: 400, message: "NetSuite 未授予授权。可关闭此页面并返回启动连接的客户端。" };
     }
     const code = callbackUrl.searchParams.get("code");
     if (!code) {
       this.settleAuthorization(pending, new NetSuiteMcpError("authorization-code-missing", "NetSuite 未返回授权码。请重新开始授权。"));
-      return { statusCode: 400, message: "NetSuite 未返回授权码。可关闭此页面并返回 VS Code。" };
+      return { statusCode: 400, message: "NetSuite 未返回授权码。可关闭此页面并返回启动连接的客户端。" };
     }
 
     try {
       const token = await this.exchangeAuthorizationCode(pending, code);
       if (!await this.rememberIfAuthorized(pending, token)) {
-        return { statusCode: 400, message: "OAuth 授权已取消。请返回 VS Code 重新开始。" };
+        return { statusCode: 400, message: "OAuth 授权已取消。请返回启动连接的客户端重新开始。" };
       }
       this.settleAuthorization(pending, token);
-      return { statusCode: 200, message: "NetSuite 授权完成。请关闭此页面并返回 VS Code。" };
+      return { statusCode: 200, message: "NetSuite 授权完成。请关闭此页面并返回启动连接的客户端。" };
     } catch (error) {
       this.settleAuthorization(pending, error instanceof Error ? error : new Error("NetSuite token 请求失败。"));
-      return { statusCode: 500, message: "NetSuite 授权未完成。请返回 VS Code 查看错误后重试。" };
+      return { statusCode: 500, message: "NetSuite 授权未完成。请返回启动连接的客户端查看错误后重试。" };
     }
   }
 
@@ -273,6 +276,7 @@ export class OAuthClient {
       try {
         await this.tokenStore.set(profileId, serializePersistedToken({ ...parsed, expiresAt: 0 }));
       } catch {
+        this.unsaved.add(profileId);
         await this.note("token_persist_failed", profileId);
       }
     });
@@ -280,6 +284,7 @@ export class OAuthClient {
 
   /** 只清内存。断开和删除档案要先成功调用 deleteStoredToken。 */
   public invalidate(profileId: string): void {
+    this.bumpGeneration(profileId);
     this.cache.delete(profileId);
   }
 
@@ -303,17 +308,18 @@ export class OAuthClient {
    * 已进入换票的授权在保存前会发现 pending 已取消，因此不会写回。
    */
   public async clear(): Promise<void> {
+    for (const id of this.generation.keys()) this.bumpGeneration(id);
     this.cache.clear();
     this.inFlight.clear();
     const pending = [...this.pendingAuthorizations.values()];
     await Promise.all(pending.map((item) => this.exclusive(item.profileId, async () => {
-      this.settleAuthorization(item, new NetSuiteMcpError("authorization-cancelled", "VS Code 已关闭，NetSuite 授权已取消。"));
+      this.settleAuthorization(item, new NetSuiteMcpError("authorization-cancelled", "后台连接已停止，NetSuite 授权已取消。"));
     })));
   }
 
   /**
    * 只在 initialize 调用一次。不读凭据库的路径仍是内存缓存。
-   * 读取失败保留凭据并跳过；损坏、无 refresh 或刷新失败则删除凭据。不打开浏览器。
+   * 读取失败保留凭据并跳过；损坏、无 refresh 或明确撤销则删除凭据。不打开浏览器。
    */
   public async restorePersistedSession(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<boolean> {
     if (!this.tokenStore) {
@@ -327,7 +333,7 @@ export class OAuthClient {
       await this.note("token_secret_read_failed", profile.id);
       return false;
     }
-    if (raw === undefined) {
+    if (generation !== this.currentGeneration(profile.id) || raw === undefined) {
       return false;
     }
     const parsed = parsePersistedToken(raw);
@@ -348,7 +354,7 @@ export class OAuthClient {
           refreshToken: parsed.refreshToken
         });
       });
-      return this.hasActiveSession(profile.id);
+      return generation === this.currentGeneration(profile.id) && this.hasActiveSession(profile.id);
     }
     if (!parsed.refreshToken) {
       if (generation === this.currentGeneration(profile.id)) {
@@ -359,10 +365,8 @@ export class OAuthClient {
     try {
       await this.refreshStored(profile, endpoints, parsed.refreshToken, generation);
       return generation === this.currentGeneration(profile.id) && this.hasActiveSession(profile.id);
-    } catch {
-      if (generation === this.currentGeneration(profile.id)) {
-        await this.deleteStoredBestEffort(profile.id);
-      }
+    } catch (error) {
+      if (!(error instanceof NetSuiteMcpError && error.code === "invalid-grant")) throw error;
       return false;
     }
   }
@@ -373,8 +377,8 @@ export class OAuthClient {
     try {
       await this.refreshStored(profile, endpoints, cached.refreshToken);
       return this.hasActiveSession(profile.id);
-    } catch {
-      // A failed silent refresh is handled by the caller, which may fall back to browser authorization.
+    } catch (error) {
+      if (!(error instanceof NetSuiteMcpError && error.code === "invalid-grant")) throw error;
       return false;
     }
   }
@@ -408,9 +412,10 @@ export class OAuthClient {
     cached: TokenValue | undefined
   ): Promise<TokenValue> {
     if (!cached?.refreshToken) {
+      this.cache.delete(profile.id);
       throw new NetSuiteMcpError(
         "authorization-required",
-        "尚未在本次 VS Code 会话中授权 NetSuite。请运行“NetSuite MCP：测试连接”并在浏览器中完成登录。"
+        "请重新启动 NetSuite 连接并在浏览器中完成登录。"
       );
     }
     return this.refreshStored(profile, endpoints, cached.refreshToken);
@@ -441,6 +446,10 @@ export class OAuthClient {
       throw new NetSuiteMcpError("token-network-error", "无法连接 NetSuite token 端点。请检查网络、accountId 与 DNS。", error);
     }
     if (!response.ok) {
+      if (body.get("grant_type") === "refresh_token" && (response.status === 400 || response.status === 401)) {
+        const rejection = await response.json().catch(() => null);
+        if (rejection?.error === "invalid_grant") throw new NetSuiteMcpError("invalid-grant", "授权已失效，请重新登录。");
+      }
       throw new NetSuiteMcpError(
         "token-request-rejected",
         `NetSuite 拒绝 token 请求（HTTP ${response.status}）。请核对 Public Client Integration、Redirect URI、AI Connector Service scope 与 Role。`,
@@ -499,7 +508,16 @@ export class OAuthClient {
       grant_type: "refresh_token",
       refresh_token: refreshToken,
       client_id: requireClientId(profile)
-    }), true);
+    }), true).catch(async (error: unknown) => {
+      if (error instanceof NetSuiteMcpError && error.code === "invalid-grant") {
+        await this.exclusive(profile.id, async () => {
+          if (generation !== this.currentGeneration(profile.id)) return;
+          this.cache.delete(profile.id);
+          await this.deleteStoredBestEffort(profile.id);
+        });
+      }
+      throw error;
+    });
     await this.remember(profile.id, token, generation);
     return token;
   }
@@ -524,6 +542,8 @@ export class OAuthClient {
     });
   }
 
+  public readonly unsaved = new Set<string>();
+
   private async writeToken(profileId: string, token: TokenValue): Promise<void> {
     this.cache.set(profileId, token);
     if (!this.tokenStore) {
@@ -531,7 +551,9 @@ export class OAuthClient {
     }
     try {
       await this.tokenStore.set(profileId, serializePersistedToken(token));
+      this.unsaved.delete(profileId);
     } catch {
+      this.unsaved.add(profileId);
       await this.note("token_persist_failed", profileId);
     }
   }
@@ -561,7 +583,9 @@ export class OAuthClient {
   }
 
   private currentGeneration(profileId: string): number {
-    return this.generation.get(profileId) ?? 0;
+    // Register reads as well as refreshes so clear() cancels pending restores.
+    if (!this.generation.has(profileId)) this.generation.set(profileId, 0);
+    return this.generation.get(profileId)!;
   }
 
   private bumpGeneration(profileId: string): void {

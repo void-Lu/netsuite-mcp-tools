@@ -1,9 +1,13 @@
 import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
-import { McpConfigWriter } from "../config/mcp-config-writer";
+interface McpConfigWriter {
+  install(targets: AgentTarget[], id: string): Promise<{ name: string }>;
+  removeAllManaged(targets: AgentTarget[]): Promise<void>;
+}
 import { AgentTarget, NetSuiteMcpError } from "../domain/types";
 import { isPlaceholderAccountId, parseSuiteAppInput } from "../net/endpoints";
-import { ProfileManager, ProfileSummary, SuiteAppCandidate, SuiteAppCandidateSource } from "../services/profile-manager";
+import type { UiManager as ProfileManager } from "../control";
+import type { ProfileSummary, SuiteAppCandidate, SuiteAppCandidateSource } from "../services/profile-manager";
 import { profileDisplayStatus } from "./profile-state";
 import { connectProfile, handleNeedsFixClick, openEnvironmentFile, openEnvironmentManager, promptFillClientIdAndConnect, runCreateEnvironmentWizard, showAndCopyRedirectUri } from "./environment-flows";
 
@@ -45,7 +49,7 @@ export function registerCommands(
     vscode.commands.registerCommand("netsuiteMcp.statusBarClick", () => runCommand(() => handleStatusBarClick(computeState, manager, store, configWriter, refreshStatus, recoverFromFailure))),
     vscode.commands.registerCommand("netsuiteMcp.configureProfile", () => runCommand(() => openEnvironmentManager(manager, refreshStatus))),
     vscode.commands.registerCommand("netsuiteMcp.startConnection", () => runCommand(() => startConnection(manager, refreshStatus))),
-    vscode.commands.registerCommand("netsuiteMcp.generateClientConfig", () => runCommand(() => generateClientConfig(manager, store, configWriter))),
+    vscode.commands.registerCommand("netsuiteMcp.generateClientConfig", () => runCommand(() => generateClientConfig(manager, configWriter))),
     vscode.commands.registerCommand("netsuiteMcp.disconnect", () => runCommand(() => disconnect(manager, refreshStatus)))
   );
 }
@@ -105,7 +109,7 @@ async function showActionMenu(
       const toolsConfig = await manager.getToolsConfig();
       items.push({ label: "切换环境", action: () => switchEnvironment(manager, refreshStatus) });
       items.push({ label: "重新授权", action: () => startConnection(manager, refreshStatus, true) });
-      items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, store, configWriter) });
+      items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, configWriter) });
       items.push({ label: "断开连接", action: () => disconnect(manager, refreshStatus) });
       items.push({
         label: "预览当前账号 /all 可用 tools",
@@ -181,7 +185,7 @@ async function previewAllTools(manager: ProfileManager, profileId: string, refre
 }
 
 async function addCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => manager.isConnected(summary.profile.id));
   if (!selected) return;
   const candidateList = await manager.listSuiteAppCandidates();
   const { toolsMode, candidates } = candidateList;
@@ -275,7 +279,7 @@ async function addSuiteAppsAndNotify(
 }
 
 async function removeCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要移除 tools 的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要移除 tools 的连接", (summary) => manager.isConnected(summary.profile.id));
   if (!selected) return;
   const config = await manager.getToolsConfig();
   if (config.toolsMode === "all") return;
@@ -293,7 +297,7 @@ async function removeCustomTools(manager: ProfileManager, refreshStatus: () => P
 }
 
 async function resetCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
-  const selected = await pickProfile(manager, "选择要初始化 tools 列表的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
+  const selected = await pickProfile(manager, "选择要初始化 tools 列表的连接", (summary) => manager.isConnected(summary.profile.id));
   if (!selected) return;
   const confirmation = await vscode.window.showWarningMessage(
     "是否初始化为标准 MCP Tools 列表（com.netsuite.mcpstandardtools）？若当前为全部 tools 模式也将切回标准列表。",
@@ -348,10 +352,9 @@ async function switchEnvironment(manager: ProfileManager, refreshStatus: () => P
 
 async function generateClientConfig(
   manager: ProfileManager,
-  store: EnvironmentStore,
   configWriter: McpConfigWriter
 ): Promise<void> {
-  const selected = await pickProfile(manager, "选择要写入 MCP 配置的连接", (summary) => summary.profile.status === "verified");
+  const selected = await pickProfile(manager, "选择要写入 MCP 配置的连接", (summary) => manager.isConnected(summary.profile.id));
   if (!selected) {
     return;
   }
@@ -359,9 +362,7 @@ async function generateClientConfig(
   if (targets.length === 0) {
     return;
   }
-  const state = await store.getState();
-  const url = await manager.getMcpUrl(selected.profile.id);
-  const server = await configWriter.install(targets, state.workspaceId, url);
+  const server = await configWriter.install(targets, selected.profile.id);
   const configuredNames = [
     ...(targets.some((target) => target !== "cline" && target !== "antigravity") ? [server.name] : []),
     ...(targets.includes("cline") ? ["Cline（netsuite-mcp）"] : []),

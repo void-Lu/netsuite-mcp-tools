@@ -185,15 +185,15 @@ describe("persisted OAuth tokens", () => {
     expect(fetchImplementation).toHaveBeenCalledTimes(1);
   });
 
-  it("deletes the secret when refresh fails or no refresh token exists, without another request", async () => {
+  it("keeps credentials on network failure and deletes expired non-refreshable credentials", async () => {
     const failed = memorySecrets({
       [profile.id]: serializePersistedToken({ accessToken: access, expiresAt: Date.now() - 1000, refreshToken: refresh })
     });
     const fetchImplementation = vi.fn<typeof fetch>(async () => { throw new Error("network down"); });
     const client = new OAuthClient(fetchImplementation, failed);
-    await expect(client.restorePersistedSession(profile, endpoints)).resolves.toBe(false);
+    await expect(client.restorePersistedSession(profile, endpoints)).rejects.toMatchObject({ code: "token-network-error" });
     expect(fetchImplementation).toHaveBeenCalledTimes(1);
-    expect(failed.data.has(profile.id)).toBe(false);
+    expect(failed.data.has(profile.id)).toBe(true);
     expect(client.hasActiveSession(profile.id)).toBe(false);
 
     const missingRefresh = memorySecrets({
@@ -244,9 +244,42 @@ describe("persisted OAuth tokens", () => {
     });
     await completeAuthorization(client);
     expect(client.hasActiveSession(profile.id)).toBe(true);
+    expect(client.unsaved.has(profile.id)).toBe(true);
     expect(warnings.join("\n")).toContain("token_persist_failed");
     expect(warnings.join("\n")).not.toContain(access);
     expect(warnings.join("\n")).not.toContain(refresh);
+  });
+
+  it("does not revive a restore after clear during a credential read", async () => {
+    let release!: (value: string) => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const secrets = { get: () => pending, set: vi.fn(), delete: vi.fn() };
+    const client = new OAuthClient(vi.fn<typeof fetch>(), secrets);
+    const restoring = client.restorePersistedSession(profile, endpoints);
+    await client.clear();
+    release(serializePersistedToken({ accessToken: access, expiresAt: Date.now() + 600_000, refreshToken: refresh }));
+    expect(await restoring).toBe(false);
+    expect(client.hasActiveSession(profile.id)).toBe(false);
+    expect(secrets.delete).not.toHaveBeenCalled();
+  });
+
+  it("shares a single rotation and warns if only memory holds the replacement", async () => {
+    const stored = serializePersistedToken({ accessToken: access, refreshToken: refresh, expiresAt: Date.now() + 600_000 });
+    const secrets: TokenSecretStore = {
+      get: async () => stored,
+      set: async (_, value) => { if (value.includes("rotated")) throw new Error("disk unavailable"); },
+      delete: vi.fn()
+    };
+    const request = vi.fn<typeof fetch>(async () => tokenResponse("rotated", "new-refresh"));
+    const client = new OAuthClient(request, secrets);
+    await client.restorePersistedSession(profile, endpoints);
+    await client.invalidateAccessToken(profile.id, access);
+    expect(client.unsaved.has(profile.id)).toBe(false);
+    const results = await Promise.all([client.getAccessToken(profile, endpoints), client.getAccessToken(profile, endpoints)]);
+    expect(results).toEqual(["rotated", "rotated"]);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(client.unsaved.has(profile.id)).toBe(true);
+    expect(secrets.delete).not.toHaveBeenCalled();
   });
 
   it("expires a stored access token after 401 and keeps the refresh token for the next session", async () => {

@@ -3,7 +3,8 @@ import * as vscode from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { ConnectionProfile, EnvironmentType } from "../domain/types";
 import { ACCOUNT_ID_FORMAT_ERROR, inferEnvironmentType, isPlaceholderAccountId, normalizeAccountId, suggestedAccountIdPrefix, validatePublicClientId } from "../net/endpoints";
-import { ProfileManager, ProfileSummary } from "../services/profile-manager";
+import type { UiManager as ProfileManager } from "../control";
+import type { ProfileSummary } from "../services/profile-manager";
 import { readTextIfExists } from "../util/files";
 import { redactIdentifier } from "../util/redaction";
 import { profileDisplayStatus } from "./profile-state";
@@ -119,8 +120,8 @@ export async function connectProfile(manager: ProfileManager, profile: Connectio
   const result = await vscode.window.withProgress(
     { location: vscode.ProgressLocation.Notification, title: forceAuthorization ? "请在浏览器重新授权 NetSuite；随后执行零数据 MCP 健康检查…" : "正在恢复或切换 NetSuite 会话…" },
     () => forceAuthorization
-      ? manager.authorizeAndVerify(profile.id, async (url) => vscode.env.openExternal(vscode.Uri.parse(url)))
-      : manager.connectOrSwitch(profile.id, async (url) => vscode.env.openExternal(vscode.Uri.parse(url)))
+      ? manager.authorizeAndVerify(profile.id)
+      : manager.connectOrSwitch(profile.id)
   );
   await refreshStatus();
   const failed = result.health.targetResults?.filter((target) => !target.ok) ?? [];

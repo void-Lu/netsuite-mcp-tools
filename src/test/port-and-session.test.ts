@@ -212,25 +212,13 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(registry.mergeAllocatedPorts).toHaveBeenCalledWith([49152]);
   });
 
-  it("auto-allocates a new port when the persisted listener port is occupied", async () => {
+  it("preserves an occupied fixed listener port", async () => {
     const store = new EnvironmentStore(await workspace("fixed"));
     await store.setListenerPort(53123);
     const manager = new PortManager(store, fakeRegistry(), () => 49152, async (port) => port !== 53123);
 
-    const port = await manager.getOrAllocate();
-    expect(port).toBe(49152);
-    expect((await store.getState()).listener.port).toBe(49152);
-  });
-
-  it("excludes the occupied listener port when auto-allocating a replacement", async () => {
-    const store = new EnvironmentStore(await workspace("exclude-old"));
-    await store.setListenerPort(53123);
-    const candidates = [53123, 49154];
-    const manager = new PortManager(store, fakeRegistry(), () => candidates.shift() ?? 49154, async (port) => port !== 53123);
-
-    const port = await manager.getOrAllocate();
-    expect(port).toBe(49154);
-    expect((await store.getState()).listener.port).toBe(49154);
+    await expect(manager.getOrAllocate()).rejects.toMatchObject({ code: "listener-port-occupied" });
+    expect((await store.reload()).listener.port).toBe(53123);
   });
 
   it("normalizes the comma-separated user allocation index without accepting invalid ports", () => {
@@ -249,7 +237,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(proxy.start).toHaveBeenCalledWith(53123);
   });
 
-  it("retries with a new port when the proxy loses the availability-check race", async () => {
+  it("reports a fixed-port conflict when the proxy loses the availability-check race", async () => {
     const store = new EnvironmentStore(await workspace("listen-race"));
     const profile = await store.createDraftProfile("1234567-sb1", "sandbox");
     await store.registerProfile(profile.profile.id, "read-client");
@@ -259,31 +247,9 @@ describe("workspace port and OAuth-session isolation", () => {
     proxy.start.mockRejectedValueOnce(Object.assign(new Error("address in use"), { code: "EADDRINUSE" }));
     const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, fakePortManager(), proxy as unknown as McpProxy);
 
-    await manager.initialize();
-    expect(proxy.start).toHaveBeenCalledTimes(2);
-  });
-
-  it("refreshes MCP configs when the listener port changes", async () => {
-    const store = new EnvironmentStore(await workspace("port-change"));
-    const created = await store.createDraftProfile("1234567-sb1", "sandbox");
-    await store.registerProfile(created.profile.id, "client-id");
-    await store.markVerified(created.profile.id);
-    await store.setListenerPort(53123);
-    const swappedPortManager = {
-      getOrAllocate: vi.fn(async () => 54000),
-      synchronizeAllocatedPorts: vi.fn(async () => undefined),
-      recordSuccessfulConnection: vi.fn(async () => undefined)
-    } as unknown as PortManager;
-    const configWriter = { refreshExisting: vi.fn(async () => undefined) } as unknown as McpConfigWriter;
-    const manager = new ProfileManager(store, fakeOAuth(), {} as HealthCheckService, swappedPortManager, fakeProxy() as unknown as McpProxy, configWriter);
-
-    await manager.initialize();
-
-    expect(configWriter.refreshExisting).toHaveBeenCalledWith(
-      expect.any(String),
-      `http://127.0.0.1:54000/${created.profile.id}/mcp`,
-      [created.profile.id]
-    );
+    await expect(manager.initialize()).rejects.toMatchObject({ code: "listener-port-occupied" });
+    expect(proxy.start).toHaveBeenCalledTimes(1);
+    expect((await store.reload()).listener.port).toBe(53123);
   });
 
   it("does not refresh MCP configs when the listener port stays the same", async () => {
@@ -655,7 +621,7 @@ describe("workspace port and OAuth-session isolation", () => {
       [second.profile.id]: serializePersistedToken({ accessToken: "b", expiresAt: Date.now() + 600_000, refreshToken: "b-refresh" })
     });
     const fetchImplementation = vi.fn<typeof fetch>(async () => failurePoint === "refresh failure"
-      ? new Response("unauthorized", { status: 401 })
+      ? new Response(JSON.stringify({ error: "invalid_grant" }), { status: 401 })
       : new Response(JSON.stringify({ access_token: "b-refreshed", refresh_token: "b-refresh-2", expires_in: 3600 }), { status: 200 }));
     const oauth = new OAuthClient(fetchImplementation, secrets);
     const health = { verify: vi.fn()
@@ -699,7 +665,7 @@ describe("workspace port and OAuth-session isolation", () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
-  it("restores the original credentials when authorizeAndVerify fails its MCP health check", async () => {
+  it.each(["health", "binding"])("rolls back new credentials on %s failure", async failure => {
     const store = new EnvironmentStore(await workspace("authorize-and-verify-rollback"));
     const profile = await verifiedProfile(store);
     const original = serializePersistedToken({ accessToken: "old-access", expiresAt: Date.now() + 600_000, refreshToken: "old-refresh" });
@@ -711,7 +677,11 @@ describe("workspace port and OAuth-session isolation", () => {
     }), { status: 200 }));
     const oauth = new OAuthClient(fetchImplementation, secrets);
     const saved = memoryActiveProfileState({ activeProfileId: profile.profile.id });
-    const health = { verify: vi.fn(async () => { throw new Error("health failed"); }) } as unknown as HealthCheckService;
+    const health = { verify: vi.fn(async () => {
+      if (failure === "health") throw new Error("health failed");
+      await store.updateEnvironment(profile.profile.id, { clientId: "changed-during-login" });
+      return { initialized: true, listedTools: true };
+    }) } as unknown as HealthCheckService;
     const manager = new ProfileManager(store, oauth, health, fakePortManager(), fakeProxy() as unknown as McpProxy, undefined, undefined, undefined, saved);
     await manager.initialize();
     const openBrowser = vi.fn(async (authorizationUrl: string) => {
@@ -721,11 +691,15 @@ describe("workspace port and OAuth-session isolation", () => {
       return true;
     });
 
-    await expect(manager.authorizeAndVerify(profile.profile.id, openBrowser)).rejects.toThrow("health failed");
+    await expect(manager.authorizeAndVerify(profile.profile.id, openBrowser)).rejects.toThrow(failure === "health" ? "health failed" : "配置已更改");
 
     expect(openBrowser).toHaveBeenCalledOnce();
     expect(fetchImplementation).toHaveBeenCalledOnce();
     expect(secrets.data.get(profile.profile.id)).toBe(original);
+    if (failure === "binding") {
+      await expect(manager.resolveProxyRoute(profile.profile.id)).resolves.toBeUndefined();
+      return;
+    }
     await expect(oauth.getAccessToken(profile.profile, buildNetSuiteEndpoints("1234567-sb1"))).resolves.toBe("old-access");
     expect(manager.getActiveProfileId()).toBe(profile.profile.id);
     await expect(manager.resolveProxyRoute(profile.profile.id)).resolves.toMatchObject({ profile: { id: profile.profile.id } });

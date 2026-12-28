@@ -2,7 +2,7 @@
   "name": "netsuite-mcp-tools",
   "displayName": "NetSuite MCP Tools",
   "description": "通过本机浏览器 OAuth 2.0 Authorization Code + PKCE 代理将 NetSuite AI Connector 安全接入 VS Code MCP 客户端。",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "publisher": "netsuite-mcp-tools",
   "license": "MIT",
   "repository": {
@@ -67,7 +67,7 @@
     "lint": "eslint src --ext .ts",
     "test": "vitest run",
     "check:docs": "node scripts/check-docs.mjs",
-    "check": "npm run check:docs && npm run typecheck && npm run lint && npm test && npm run compile",
+    "check": "npm run check:docs && npm run typecheck && npm run lint && npm test && npm run compile && node --test scripts/daemon.test.cjs",
     "package": "npm run compile && vsce package"
   },
   "dependencies": {
@@ -82,5 +82,8 @@
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.65.0",
     "vitest": "^4.1.10"
+  },
+  "bin": {
+    "netsuite-mcp": "out/cli.js"
   }
 }

@@ -4,6 +4,12 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.0] - 2026-12-28
+
+- 增加 Windows 独立后台与 netsuite-mcp CLI，插件通过当前用户命名管道共用连接。关闭客户端后继续服务。
+- 升级须安装配套 npm 包并重新授权。后台用 Windows DPAPI 保存凭据，区分网络中断与授权失效。
+- 固定端口冲突直接报告，校验本地 MCP Origin。保留一级菜单预览与纯工具名复制。
+
 ## [0.4.2] - 2026-12-28
 
 ### 变更

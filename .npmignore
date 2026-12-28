@@ -1,0 +1,9 @@
+/*
+!/out/
+/out/**
+!/out/**/
+!/out/**/*.js
+/out/test/
+/out/ui/
+/out/services/vscode-*
+/out/extension.js

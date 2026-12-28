@@ -144,7 +144,7 @@ export class McpAggregator {
     }
     if (rpc.method === "notifications/initialized") return { status: 202, body: "" };
     if (rpc.method === "tools/list") return result(200, { jsonrpc: "2.0", id: rpc.id, result: { tools: [] } });
-    if (rpc.method === "tools/call") return result(200, rpcError(rpc.id, -32602, "当前未启用任何 SuiteApp MCP 工具。请在状态栏菜单添加 custom tools 或初始化 tools 列表。"));
+    if (rpc.method === "tools/call") return result(200, rpcError(rpc.id, -32602, "当前未启用任何 SuiteApp MCP 工具。请通过插件添加 custom tools 或通过 CLI reset 初始化 tools 列表。"));
     if (rpc.method === "ping") return result(200, { jsonrpc: "2.0", id: rpc.id, result: {} });
     return result(200, rpcError(rpc.id, -32601, "Capability not supported."));
   }

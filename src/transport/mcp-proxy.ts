@@ -84,7 +84,10 @@ export class McpProxy {
     this.server = undefined;
     this.port = undefined;
     if (server.listening) {
-      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+        server.closeAllConnections();
+      });
     }
     await this.logger.info("proxy_stopped");
   }
@@ -117,6 +120,11 @@ export class McpProxy {
         this.respondAuthorizationCallback(response, result.statusCode, result.message);
         return;
       }
+      const origin = request.headers.origin;
+      if (origin !== undefined && origin !== `http://127.0.0.1:${this.port}` && origin !== `http://localhost:${this.port}`) {
+        this.respond(response, 403, "Origin forbidden");
+        return;
+      }
       const segments = localUrl.pathname.split("/").filter(Boolean);
       if (segments.length !== 2 || segments[1] !== "mcp") {
         this.respond(response, 404, "未找到 MCP 入口。");
@@ -124,7 +132,7 @@ export class McpProxy {
       }
       const route = await this.resolveRoute(segments[0]);
       if (!route) {
-        this.respond(response, 503, "该 MCP 连接未启用。请在 VS Code 中启动连接。");
+        this.respond(response, 503, "该 MCP 连接未启用。请通过 CLI 或插件启动连接。");
         return;
       }
       // Cline Streamable HTTP probes GET Accept: text/event-stream for SSE.

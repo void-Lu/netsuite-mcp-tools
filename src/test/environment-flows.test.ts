@@ -280,7 +280,7 @@ describe("environment management flows", () => {
     const actions = calls[1][0] as Array<{ label: string }>;
     expect(actions.map(({ label }) => label)).toContain("切换为此连接");
     expect(actions.map(({ label }) => label)).toContain("重新授权（浏览器）");
-    expect(connect).toHaveBeenCalledWith(other.profile.id, expect.any(Function));
+    expect(connect).toHaveBeenCalledWith(other.profile.id);
   });
 
   it("routes the connected menu reauthorization action to browser authorization", async () => {
@@ -294,7 +294,7 @@ describe("environment management flows", () => {
 
     await vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")?.();
 
-    expect(authorize).toHaveBeenCalledWith(profile.profile.id, expect.any(Function));
+    expect(authorize).toHaveBeenCalledWith(profile.profile.id);
   });
 
   it("shows all real environments in the switch picker and labels the active one", async () => {
@@ -321,7 +321,7 @@ describe("environment management flows", () => {
     expect(calls[1].options?.title).toBe("选择要启动的 NetSuite 连接");
     expect(calls[1].items).toHaveLength(2);
     expect(calls[1].items.find(({ summary }) => summary?.profile.id === active.profile.id)?.description).toContain("connected");
-    expect(connect).toHaveBeenCalledWith(active.profile.id, expect.any(Function));
+    expect(connect).toHaveBeenCalledWith(active.profile.id);
   });
 
   it("shows an informational message instead of switching when only one real environment exists", async () => {
@@ -364,7 +364,7 @@ describe("environment management flows", () => {
     accept();
     await running;
 
-    expect(connect).toHaveBeenCalledWith(draft.profile.id, expect.any(Function));
+    expect(connect).toHaveBeenCalledWith(draft.profile.id);
   });
 
   it("keeps production connection behind its modal confirmation", async () => {

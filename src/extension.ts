@@ -1,41 +1,76 @@
 import * as vscode from "vscode";
+import { join } from "node:path";
 import { EnvironmentStore } from "./config/environment-store";
-import { McpConfigWriter } from "./config/mcp-config-writer";
-import { OAuthClient, tokenSecretKey, TokenSecretStore } from "./net/oauth-client";
-import { HealthCheckService } from "./services/health-check";
+import { Control, Offline, Status, UiManager } from "./control";
 import { VsCodeAllocatedPortRegistry } from "./services/vscode-allocated-port-registry";
 import { VsCodeSuiteAppHistoryRegistry } from "./services/vscode-suiteapp-history-registry";
-import { PortManager } from "./services/port-manager";
-import { ProfileManager } from "./services/profile-manager";
-import { RedactedLogger } from "./services/redacted-logger";
-import { McpProxy } from "./transport/mcp-proxy";
 import { BarState, NeedsFixReason, registerCommands } from "./ui/commands";
 import { NetSuiteMcpError } from "./domain/types";
-import { ActiveProfileState, ActiveProfileStore } from "./services/active-profile-store";
 import { connectedStatusTooltip } from "./ui/profile-state";
 
-let activeManager: ProfileManager | undefined;
+let subscription: vscode.Disposable | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const workspaceRoot = getSupportedWorkspaceRoot();
-  if (!workspaceRoot) {
-    return;
-  }
+  if (!workspaceRoot || !vscode.workspace.isTrusted) return;
   const store = new EnvironmentStore(workspaceRoot);
-  const logger = new RedactedLogger(store.paths.logsDirectory);
-  const oauthClient = new OAuthClient(fetch, new VsCodeTokenSecretStore(context.secrets, () => store.getWorkspaceId()), logger);
-  const healthCheck = new HealthCheckService(oauthClient, fetch, logger);
-  const portManager = new PortManager(store, new VsCodeAllocatedPortRegistry());
-  const profileManagerRef: { current?: ProfileManager } = {};
-  const proxy = new McpProxy(
-    oauthClient,
-    async (profileId) => profileManagerRef.current?.resolveProxyRoute(profileId),
-    logger
-  );
-  const configWriter = new McpConfigWriter(workspaceRoot);
-  const manager = new ProfileManager(store, oauthClient, healthCheck, portManager, proxy, configWriter, new VsCodeSuiteAppHistoryRegistry(), logger, new VsCodeActiveProfileStore(context.workspaceState));
-  profileManagerRef.current = manager;
-  activeManager = manager;
+  const control = new Control(workspaceRoot,
+    join(process.env.APPDATA!, "npm/node_modules/netsuite-mcp-tools/out/daemon.js"),
+    join(process.env.ProgramFiles!, "nodejs/node.exe"));
+  let current: Status | undefined;
+  let migration: { pid?: number; task: Promise<void> } | undefined;
+  let warnedPid: number | undefined;
+  function importLegacy(status: Status, retry = false) {
+    if (migration && migration.pid === status.pid) return migration.task;
+    if (!retry && warnedPid === status.pid) return Promise.resolve();
+    const task = Promise.all([new VsCodeAllocatedPortRegistry().getAllocatedPorts(),
+      new VsCodeSuiteAppHistoryRegistry().getKnownSuiteApps()])
+      .then(([ports, apps]) => control.request<void>("import", ports, apps, context.workspaceState.get("netsuiteMcp.activeProfile")))
+      .catch(() => {
+        if (migration?.pid !== status.pid) return;
+        migration = undefined;
+        if (warnedPid !== status.pid) {
+          warnedPid = status.pid;
+          void vscode.window.showWarningMessage("旧版非机密设置导入失败，将在下次操作时重试。");
+        }
+      });
+    migration = { pid: status.pid, task };
+    return task;
+  }
+  async function attach() {
+    await control.ensure();
+    const status = await control.status();
+    await importLegacy(status, true);
+    return status;
+  }
+  async function call<T>(action: string, ...args: unknown[]): Promise<T> {
+    if (action === "backupAndResetCorruptedEnvironment") await control.ensure();
+    else await attach();
+    return control.request(action, ...args);
+  }
+  const manager: UiManager = {
+    listProfiles: async () => (current = await attach()).profiles,
+    getActiveProfileId: () => current?.active,
+    isConnected: id => current?.active === id,
+    connectOrSwitch: async id => control.request((await attach()).active ? "switch" : "start", id),
+    authorizeAndVerify: id => call("authorize", id),
+    disconnect: () => control.request<void>("disconnect").catch(error => {
+      if (!(error instanceof Offline)) throw error;
+    }),
+    getToolsConfig: () => call("getToolsConfig"),
+    getRedirectUri: () => call("getRedirectUri"),
+    createEnvironment: data => call("createEnvironment", data),
+    updateEnvironment: (id, patch) => call("updateEnvironment", id, patch),
+    previewEnvironmentUpdate: (id, patch) => call("previewEnvironmentUpdate", id, patch),
+    deleteEnvironment: id => call("deleteEnvironment", id),
+    backupAndResetCorruptedEnvironment: () => call("backupAndResetCorruptedEnvironment"),
+    listSuiteAppCandidates: () => call("listSuiteAppCandidates"),
+    previewAllTools: id => call("previewAllTools", id),
+    switchToAllTools: id => call("switchToAllTools", id),
+    addSuiteApps: (id, input) => call("addSuiteApps", id, input),
+    removeSuiteApps: (id, ids) => call("removeSuiteApps", id, ids),
+    resetToolsConfig: id => call("resetToolsConfig", id)
+  };
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
   statusBar.command = "netsuiteMcp.statusBarClick";
   context.subscriptions.push(statusBar);
@@ -46,7 +81,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     if (activationFailure) {
       return { kind: "needsFix", reason: activationFailure };
     }
-    const profiles = await manager.listProfiles();
+    const profiles = current?.profiles ?? Object.values((await store.reload()).environments)
+      .flatMap(environment => environment.profiles.map(profile => ({ environment, profile })));
     const activeProfileId = manager.getActiveProfileId();
     const active = profiles.find(({ profile }) =>
       profile.id === activeProfileId && profile.status === "verified" && manager.isConnected(profile.id));
@@ -57,8 +93,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return { kind: "unconfigured", hasValidConfig, profiles };
   };
 
-  const refreshStatus = async (): Promise<void> => {
-    const state = await computeState();
+  let sequence = 0;
+  const render = async (ticket: number): Promise<void> => {
+    const state = await computeState().catch((error): BarState => {
+      const reason = failureReason(error);
+      if (ticket === sequence) activationFailure = reason;
+      return { kind: "needsFix", reason };
+    });
+    if (ticket !== sequence) return;
     switch (state.kind) {
       case "needsFix":
         statusBar.text = "$(error) NetSuite MCP：需要修复";
@@ -78,56 +120,43 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     statusBar.show();
   };
 
-  const recoverFromFailure = async (): Promise<void> => {
-    activationFailure = undefined;
-    try {
-      await manager.initialize();
-    } catch (error) {
-      activationFailure = failureReason(error);
-    }
-    await refreshStatus();
-  };
-  registerCommands(context, manager, store, configWriter, refreshStatus, computeState, recoverFromFailure);
-  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(workspaceRoot, ".netsuite-mcp/environment.json"));
-  let syncTimer: NodeJS.Timeout | undefined;
-  const syncFromDisk = (): void => {
-    if (syncTimer) clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => {
-      void manager.syncWithDiskState().then(async () => {
-        if (activationFailure?.kind === "environment") await recoverFromFailure();
-        else await refreshStatus();
-      }).catch(async (error: unknown) => {
-        activationFailure = failureReason(error);
-        await refreshStatus();
-      });
-    }, 300);
-  };
-  watcher.onDidChange(syncFromDisk);
-  watcher.onDidCreate(syncFromDisk);
-  watcher.onDidDelete(syncFromDisk);
-  context.subscriptions.push(watcher, new vscode.Disposable(() => { if (syncTimer) clearTimeout(syncTimer); }));
-  context.subscriptions.push(new vscode.Disposable(() => {
-    if (activeManager === manager) {
-      activeManager = undefined;
-    }
-    void manager.stop();
-  }));
-
-  try {
-    await store.load();
-    await manager.initialize();
-    await refreshStatus();
-    await logger.info("extension_activated");
-  } catch (error) {
-    activationFailure = failureReason(error);
-    await logger.error("extension_activation_failed", { message: error instanceof Error ? error.message : "unknown" });
-    await refreshStatus();
+  function update(status?: Status, error?: unknown) {
+    if (status?.warning && status.warning !== current?.warning) void vscode.window.showWarningMessage(status.warning);
+    current = status;
+    activationFailure = error && !(error instanceof Offline) ? failureReason(error) : undefined;
+    const ticket = ++sequence;
+    void render(ticket).then(() => {
+      if (ticket !== sequence) return;
+      if (!current && !activationFailure) statusBar.text = "$(debug-disconnect) NetSuite MCP：后台离线";
+      if (current?.state === "authorizing") statusBar.text = "$(sync~spin) NetSuite MCP：授权中";
+      if (current?.state === "login-required") statusBar.text = "$(key) NetSuite MCP：需登录";
+      if (current?.state === "error") statusBar.text = "$(error) NetSuite MCP：连接异常";
+    });
   }
+  async function refreshStatus() {
+    const ticket = sequence;
+    try {
+      const status = await control.status();
+      if (ticket === sequence) update(status);
+    } catch (error) { if (ticket === sequence) update(undefined, error); }
+  }
+  async function recoverFromFailure() {
+    try { update(await attach()); } catch (error) { update(undefined, error); }
+  }
+  registerCommands(context, manager, store, {
+    install: (targets, id) => call("install", id, targets),
+    removeAllManaged: targets => call("clean", null, targets)
+  }, refreshStatus, computeState, recoverFromFailure);
+  subscription = control.subscribe((status, error) => {
+    update(status, error);
+    if (status) void importLegacy(status);
+  });
+  context.subscriptions.push(subscription);
 }
 
-export async function deactivate(): Promise<void> {
-  await activeManager?.stop();
-  activeManager = undefined;
+export function deactivate(): void {
+  subscription?.dispose();
+  subscription = undefined;
 }
 
 function getSupportedWorkspaceRoot(): string | undefined {
@@ -139,37 +168,6 @@ function getSupportedWorkspaceRoot(): string | undefined {
     return undefined;
   }
   return folders[0].uri.fsPath;
-}
-
-class VsCodeTokenSecretStore implements TokenSecretStore {
-  public constructor(
-    private readonly secrets: vscode.SecretStorage,
-    private readonly workspaceId: () => string
-  ) {}
-
-  public async get(profileId: string): Promise<string | undefined> {
-    return this.secrets.get(tokenSecretKey(this.workspaceId(), profileId));
-  }
-
-  public async set(profileId: string, value: string): Promise<void> {
-    await this.secrets.store(tokenSecretKey(this.workspaceId(), profileId), value);
-  }
-
-  public async delete(profileId: string): Promise<void> {
-    await this.secrets.delete(tokenSecretKey(this.workspaceId(), profileId));
-  }
-}
-
-class VsCodeActiveProfileStore implements ActiveProfileStore {
-  public constructor(private readonly workspaceState: vscode.Memento) {}
-
-  public async get(): Promise<ActiveProfileState> {
-    return this.workspaceState.get<ActiveProfileState>("netsuiteMcp.activeProfile", {});
-  }
-
-  public async update(state: ActiveProfileState): Promise<void> {
-    await this.workspaceState.update("netsuiteMcp.activeProfile", state);
-  }
 }
 
 function failureReason(error: unknown): NeedsFixReason {

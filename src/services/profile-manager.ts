@@ -11,8 +11,6 @@ import { RedactedLogger } from "./redacted-logger";
 import { redactIdentifier } from "../util/redaction";
 import { ActiveProfileStore, noOpActiveProfileStore } from "./active-profile-store";
 
-const MAX_PROXY_START_ATTEMPTS = 3;
-
 export interface ProfileSummary {
   environment: NetSuiteEnvironment;
   profile: ConnectionProfile;
@@ -60,6 +58,7 @@ export class ProfileManager {
 
   private readonly activeSessionSnapshots = new Map<string, { accountId: string; clientId: string }>();
   private activeProfileId?: string;
+  public configWarning = false;
   private lastToolsSignature?: string;
 
   public async initialize(): Promise<void> {
@@ -108,7 +107,7 @@ export class ProfileManager {
    * Starts a Public Client Authorization Code + PKCE exchange and only marks a
    * profile verified after the zero-data MCP health check succeeds.
    */
-  public async authorizeAndVerify(profileId: string, openBrowser: AuthorizationBrowserOpener): Promise<ProfileVerificationResult> {
+  public async authorizeAndVerify(profileId: string, openBrowser: AuthorizationBrowserOpener = async () => false): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
     if (!found.profile.clientId?.trim()) {
       throw new NetSuiteMcpError("profile-not-registered", "请先在「管理环境配置」中填写 NetSuite Public Client ID。");
@@ -122,7 +121,9 @@ export class ProfileManager {
     const endpoints = buildNetSuiteEndpoints(found.environment.accountId, toolsConfig);
     const health = await this.oauthClient.preserveSessionOnFailure(profileId, async () => {
       await this.oauthClient.authorize(found.profile, endpoints, redirectUri, openBrowser);
-      return this.healthCheck.verify(found.profile, endpoints);
+      const result = await this.healthCheck.verify(found.profile, endpoints);
+      await this.checkBinding(found);
+      return result;
     });
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
@@ -131,7 +132,7 @@ export class ProfileManager {
     return { environment: found.environment, profile: verified, health };
   }
 
-  public async connectOrSwitch(profileId: string, openBrowser: AuthorizationBrowserOpener): Promise<ProfileVerificationResult> {
+  public async connectOrSwitch(profileId: string, openBrowser: AuthorizationBrowserOpener = async () => false): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
     if (!found.profile.clientId?.trim()) {
       throw new NetSuiteMcpError("profile-not-registered", "请先在「管理环境配置」中填写 NetSuite Public Client ID。");
@@ -172,6 +173,7 @@ export class ProfileManager {
   public async verify(profileId: string): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
     const health = await this.healthCheck.verify(found.profile, buildNetSuiteEndpoints(found.environment.accountId, await this.store.getToolsConfig()));
+    await this.checkBinding(found);
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
@@ -184,6 +186,7 @@ export class ProfileManager {
     this.activeSessionSnapshots.clear();
     await this.oauthClient.clear();
     await this.proxy.stop();
+    this.configWarning = false;
   }
 
   public async remove(profileId: string): Promise<ProfileSummary> {
@@ -240,6 +243,7 @@ export class ProfileManager {
     await this.oauthClient.clear();
     await this.proxy.stop();
     const result = await this.store.backupAndResetCorrupted();
+    this.configWarning = false;
     await this.logInfo("environment_reset_from_backup");
     return result;
   }
@@ -445,8 +449,17 @@ export class ProfileManager {
     if (!this.hasAnyActiveSession() && !this.oauthClient.hasPendingAuthorizations()) await this.proxy.stop();
   }
 
+  private async checkBinding(found: ProfileSummary): Promise<void> {
+    const current = await this.requireProfile(found.profile.id);
+    if (!sameSnapshot(sessionSnapshot(found.environment, found.profile), current.environment, current.profile)) {
+      this.invalidateSession(found.profile.id);
+      throw new NetSuiteMcpError("environment-changed", "授权期间配置已更改，请重试。");
+    }
+  }
+
   private async verifyAndActivate(found: ProfileSummary, endpoints: ReturnType<typeof buildNetSuiteEndpoints>): Promise<ProfileVerificationResult> {
     const health = await this.healthCheck.verify(found.profile, endpoints);
+    await this.checkBinding(found);
     const verified = found.profile.status === "verified" ? found.profile : await this.store.markVerified(found.profile.id);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
@@ -478,9 +491,10 @@ export class ProfileManager {
     try {
       const state = await this.store.getState();
       const profileIds = Object.values(state.environments).flatMap(({ profiles }) => profiles.map(({ id }) => id));
+      this.configWarning = false;
       await this.configWriter.refreshExisting(state.workspaceId, url, profileIds);
     } catch {
-      // A protected or malformed agent config must not block an established connection.
+      this.configWarning = true;
     }
   }
 
@@ -493,7 +507,7 @@ export class ProfileManager {
   }
 
   public async getRedirectUri(): Promise<string> {
-    return `http://127.0.0.1:${await this.portManager.getOrAllocate()}/oauth/callback`;
+    return this.proxy.getAuthorizationCallbackUrl() ?? `http://127.0.0.1:${await this.portManager.getOrAllocate()}/oauth/callback`;
   }
 
   /** 为 NetSuite Integration 提供一个持久化的精确 loopback Redirect URI。 */
@@ -516,29 +530,13 @@ export class ProfileManager {
     if (this.proxy.isListening()) {
       return;
     }
-    const previousPort = (await this.store.getState()).listener.port;
-    let port = 0;
-    for (let attempt = 0; attempt < MAX_PROXY_START_ATTEMPTS; attempt += 1) {
-      port = await this.portManager.getOrAllocate();
-      try {
-        await this.proxy.start(port);
-        if (previousPort > 0 && port !== previousPort) {
-          await this.refreshMcpConfigs(port);
-        }
-        return;
-      } catch (error) {
-        if (!isAddressInUse(error)) {
-          throw error;
-        }
-        // 可用性检查与 bind 之间出现竞态：getOrAllocate 会检测到旧端口被占用并分配新端口
-      }
+    const port = await this.portManager.getOrAllocate();
+    try {
+      await this.proxy.start(port);
+    } catch (error) {
+      if (isAddressInUse(error)) throw listenerPortOccupied(port);
+      throw error;
     }
-    throw listenerPortOccupied(port);
-  }
-
-  /** 端口变更后同步更新已生成的 MCP 配置中的 URL。刷新失败不影响代理启动。 */
-  private async refreshMcpConfigs(port: number): Promise<void> {
-    if (this.activeProfileId) await this.refreshExistingMcpConfig(`http://127.0.0.1:${port}/${this.activeProfileId}/mcp`);
   }
 
   private async requireProfile(profileId: string): Promise<ProfileSummary> {
@@ -568,7 +566,7 @@ function isMcpUnauthorized(error: unknown): error is NetSuiteMcpError {
   return error instanceof NetSuiteMcpError && error.code === "mcp-health-rejected" && error.httpStatus === 401;
 }
 
-function sessionSnapshot(environment: NetSuiteEnvironment, profile: ConnectionProfile): { accountId: string; clientId: string } {
+export function sessionSnapshot(environment: NetSuiteEnvironment, profile: ConnectionProfile): { accountId: string; clientId: string } {
   return { accountId: normalizeAccountId(environment.accountId), clientId: profile.clientId?.trim() ?? "" };
 }
 

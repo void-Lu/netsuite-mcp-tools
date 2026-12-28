@@ -2,9 +2,29 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.4.2**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.5.0**。版本变更详见 `CHANGELOG.md`。
 
-> 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration；授权码、PKCE verifier 与 state 仅在当前 VS Code Extension Host 内存中存在。OAuth token 由 VS Code SecretStorage 持久化，不写入项目文件或日志。
+> 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration；授权码、PKCE verifier 与 state 仅在独立后台内存中存在。OAuth token 由 Windows DPAPI 持久化，不写入项目文件或日志。
+
+## Windows 后台与 CLI
+
+在本机安装 Node.js 22 或 24（默认位置 `%ProgramFiles%\nodejs\node.exe`）并保留 Windows PowerShell 5.1。先停止旧代理，再用 `npm install -g ./netsuite-mcp-tools-0.5.0.tgz` 安装配套内部包，使用默认前缀 `%APPDATA%\npm`。构建内部包可执行 `npm run compile` 和 `npm pack`。插件仅从上述固定位置启动后台，请使用受信任的本地单文件夹。旧版 SecretStorage 不导出，首次连接需重新授权。升级或回退前执行 `stop`。
+
+在工作区运行以下命令，或追加 `--workspace "C:\项目目录"`。先通过插件创建档案并登记精确的回调地址。CLI 使用 profiles 输出的档案 ID，启动或切换前核实目标账号及环境。
+
+```powershell
+netsuite-mcp profiles
+netsuite-mcp start --profile <ID>
+netsuite-mcp status
+netsuite-mcp switch --profile <ID>
+netsuite-mcp preview --profile <ID>
+netsuite-mcp disconnect
+netsuite-mcp stop
+```
+
+查询不会登录。重复启动同一档案复用连接。切换目标验证成功后更新已有受管 URL，请让 Agent 重连。`preview` 只读，`all` 启用全部工具，`reset` 恢复默认工具，均需指定当前档案。后台以当前 Windows 用户和工作区区分，配置与 DPAPI 密文保存在 `%LOCALAPPDATA%\NetSuiteMcp`。手动断开保留凭据并关闭 HTTP，stop 同时退出后台。注销、重启或崩溃后需显式启动。网络故障保留凭据，明确撤销后请重新登录，密文更新失败时当前会话仍可用，重启需登录。
+
+只向 Agent 提供 `http://127.0.0.1:<port>/<profileId>/mcp`。本地 HTTP 没有额外身份认证，同机进程可能调用它。浏览器 Origin 仅接受相同端口的 HTTP 127.0.0.1 或 localhost，允许无 Origin 的本地客户端。回调 `http://127.0.0.1:<port>/oauth/callback` 须精确登记，Oracle 账号兼容性待授权实测。
 
 ## 支持范围
 
@@ -20,7 +40,7 @@
 - 只监听 `127.0.0.1`；不监听局域网或 IPv6 地址。
 - 每个工作区保存 `/.netsuite-mcp/environment.json`。其中只含可共享的非机密连接元数据、固定端口和端口排除清单。扩展将 `/.netsuite-mcp/logs/`、`/.vscode/mcp.json` 和 `/.mcp.json` 加入 `.gitignore`，并在生成 Antigravity 配置时补充 `/.agents/mcp_config.json`。
 - `environment.json` 只保存非机密 profile 元数据、Public Client `clientId` 和受控的 loopback Redirect URI。
-- 不生成或保存证书、私钥、Client Secret；授权码、PKCE verifier 与 state 只在内存中短暂使用，access/refresh token 仅进入 VS Code SecretStorage。
+- 不生成或保存证书、私钥、Client Secret；授权码、PKCE verifier 与 state 只在内存中短暂使用，access/refresh token 仅进入 Windows DPAPI。
 - 授权材料、认证头和 HTTP 正文不落盘、不写日志。
 - 同一 Windows 用户下的恶意进程理论上可发现 loopback 端口，因此必须使用 NetSuite 最小权限 Role，且不要在不可信共享帐户上运行。
 
@@ -35,9 +55,9 @@
 | 已连接 | `NetSuite MCP：已连接` | 弹出操作下拉框 |
 | 需要修复 | `NetSuite MCP：需要修复` | 代理失败可重试；损坏的 environment.json 可手动修复或备份后重置 |
 
-已连接时状态栏悬浮提示显示当前 Account ID。多环境工作区可在状态栏菜单选择「切换环境」，优先恢复 SecretStorage 中的授权并静默刷新；只有本机保存的活跃环境会自动续连。环境管理和连接选择列表以 `connected` 标记当前连接，其他已授权环境仍显示 `verified`。
+已连接时状态栏悬浮提示显示当前 Account ID。多环境工作区可在状态栏菜单选择「切换环境」，优先恢复 DPAPI 中的授权并静默刷新；重开插件时显示后台的当前连接。环境管理和连接选择列表以 `connected` 标记当前连接，其他已授权环境仍显示 `verified`。
 
-VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前代理并保留所有环境凭据；之后可直接免浏览器恢复。修改 Account ID / Client ID 或删除环境时仍会清除对应凭据。新增环境会依据当前连接或已有环境预填 `<base>-sb`。填沙盒账号时请补上正整数编号（如 `1234567-sb1`），填生产账号时请去掉 `-sb`（如 `1234567`）。也可粘贴 `1234567_SB2` 这类沙盒账号写法。
+Windows DPAPI 持久化加密 OAuth 凭据。断开连接只停止当前代理并保留所有环境凭据；之后可直接免浏览器恢复。修改 Account ID / Client ID 或删除环境时仍会清除对应凭据。新增环境会依据当前连接或已有环境预填 `<base>-sb`。填沙盒账号时请补上正整数编号（如 `1234567-sb1`），填生产账号时请去掉 `-sb`（如 `1234567`）。也可粘贴 `1234567_SB2` 这类沙盒账号写法。
 
 状态栏看板负责新增、编辑和删除环境配置。它会自动规范化 Account ID、保持环境键和值一致，并在录入 Client ID 时显示精确 Redirect URI。每个工作区最多一个 production 环境；已有 production 时请在管理菜单中编辑。`environment.json` 可随项目共享，日常配置不需要手动编辑；看板末尾保留高级打开入口。
 
@@ -90,8 +110,8 @@ VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前
 
 ## 断开连接与重新授权
 
-- **关闭 VS Code**：只停止本机代理并取消未完成的授权。不删除已保存的 Token，也不把已验证档案降为 `registered`。再次打开时，距过期超过 5 分钟的 Token 直接续连，不重新登录、不向 NetSuite 换新 Token。已过期或不足 5 分钟则静默刷新一次；失败才清除凭据，且不弹浏览器。
-- **断开连接**：在已连接状态下，从下拉框选择 **断开连接**。扩展会停止当前本机代理并保留所有环境的 SecretStorage 凭据与 `verified` 状态；断开后重启不会自动连接，下次启动时可免浏览器恢复。关闭窗口不等于断开。已生成的 MCP 配置不会被自动清理。
+- **关闭 VS Code 或终端**：只结束当前客户端，后台连接和待完成的浏览器授权继续有效。
+- **断开连接**：在已连接状态下，从下拉框选择 **断开连接**。扩展会停止当前本机代理并保留所有环境的 DPAPI 凭据与 `verified` 状态；断开后重启不会自动连接，下次启动时可免浏览器恢复。关闭窗口不等于断开。已生成的 MCP 配置不会被自动清理。
 - **重新授权**：在已连接状态下，从下拉框选择 **重新授权**。扩展会打开浏览器完成新一轮 OAuth 授权；在新的授权完成之前，旧的 token 仍然有效，不会提前清除。
 - 扩展不会自动撤销 NetSuite 远端 Integration 或其已授予的访问权限。
 - **清理 MCP 配置**操作会弹出多选下拉框。VS Code、Claude Code 和 Codex 会扫描对应配置并删除由本扩展托管的 `netsuite-mcp-*` 条目；Cline 只删除通过 loopback 所有权检查的精确 `netsuite-mcp` 键；Antigravity 会删除通过所有权检查的短键 `netsuite-mcp` 以及旧的 `netsuite-mcp-*` 托管条目。其他配置均保留。
@@ -104,9 +124,9 @@ VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前
 | 浏览器授权失败或回调超时 | 核对 Public Client、Redirect URI（必须与看板显示的地址完全一致）、Authorization Code Grant、AI Connector Service scope 与 OAuth 2.0 feature。 |
 | MCP 初始化失败 | 确认 SuiteApp 已安装、使用 MCP `2025-06-18`、Role 为非 Administrator 且具有 MCP Server Connection / OAuth 2.0 Access Tokens / REST Web Services 所需权限，并仅在 sandbox 运行 Phase 0。 |
 | MCP 健康检查成功，但 Agent 未显示任何工具 | 确认目标 NetSuite 账号已安装并启用 Oracle NetSuite 发布的 **MCP Standard Tools** SuiteApp。仅具备 AI Connector Service scope 可以完成 OAuth 和 MCP 握手；若该 SuiteApp 未安装或未生效，`tools/list` 仍可能成功返回空列表。安装或更新后，重新授权，并重启本地代理与 Agent 的 MCP 会话。 |
-| 本地端口冲突 | 扩展会自动分配新的回调端口并更新 `environment.json`，同时同步刷新已生成的 MCP 配置（`.vscode/mcp.json`、`.mcp.json`、`.codex/config.toml` 及 profile 路径匹配的 Cline 和 Antigravity 条目）中的 URL。由于 NetSuite 对 loopback Redirect URI 不校验端口（RFC 8252），无需在 Integration 中更新 Redirect URI。仅在多次自动分配均失败时，需关闭占用高位端口的程序后重试。 |
+| 本地端口冲突 | 保留固定端口，释放端口后重试。 |
 | 本机代理提示需要授权 | 点击状态栏，从下拉框选择 **启动连接** 或 **重新授权**。扩展会用系统默认浏览器打开授权页。若该浏览器已登录 NetSuite，可能直接沿用当前账号和角色。 |
-| Agent 未连接 | 检查 VS Code 是否打开该工作区、profile 是否已验证，以及对应 Agent 的 MCP 配置是否存在且有效。Cline 使用 `CLINE_MCP_SETTINGS_PATH` 指向的 settings 文件，或默认的 `~/.cline/data/settings/cline_mcp_settings.json`。 |
+| Agent 未连接 | 检查该工作区后台是否运行、profile 是否已验证，以及对应 Agent 的 MCP 配置是否存在且有效。Cline 使用 `CLINE_MCP_SETTINGS_PATH` 指向的 settings 文件，或默认的 `~/.cline/data/settings/cline_mcp_settings.json`。 |
 | environment.json 损坏或格式异常 | 状态栏显示「需要修复」时，可打开原文件手动修复；也可选择备份原文件并重置为干净配置。 |
 | 需要恢复重置前的配置 | 在 `/.netsuite-mcp/` 查找重置时生成的 `environment.json.bak.<时间戳>`，并按团队流程恢复。 |
 

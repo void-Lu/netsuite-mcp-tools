@@ -24,7 +24,12 @@ describe("McpProxy local boundary", () => {
       new RedactedLogger(join(root, "logs"))
     );
     const port = await proxy.start(0);
-    const response = await fetch(`http://127.0.0.1:${port}/read-profile/mcp`);
+    const url = `http://127.0.0.1:${port}/read-profile/mcp`;
+    for (const origin of ["https://untrusted.example", "null", "http://localhost:1"]) {
+      expect((await fetch(url, { headers: { origin } })).status).toBe(403);
+    }
+    expect((await fetch(url, { headers: { origin: new URL(url).origin } })).status).toBe(503);
+    const response = await fetch(url);
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ error: expect.stringContaining("未启用") });
     await proxy.stop();
@@ -92,7 +97,7 @@ describe("McpProxy local boundary", () => {
     const proxy = new McpProxy(oauth, async () => undefined, new RedactedLogger(join(root, "logs")));
     const port = await proxy.start(0);
 
-    const success = await fetch(`http://127.0.0.1:${port}/oauth/callback?state=never-log-this`);
+    const success = await fetch(`http://127.0.0.1:${port}/oauth/callback?state=never-log-this`, { headers: { origin: "null" } });
     expect(success.status).toBe(200);
     expect(await success.text()).toContain("完成");
     expect(oauth.completeAuthorizationCallback).toHaveBeenCalledTimes(1);

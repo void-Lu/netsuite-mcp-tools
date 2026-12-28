@@ -13,7 +13,8 @@ const { WindowsSecrets, History } = require("../out/windows");
 const { EnvironmentStore } = require("../out/config/environment-store");
 
 test("usage errors write only stderr and exit with code 2", async () => {
-  for (const args of [[], ["--help"], ["--unknown"], ["start"]]) {
+  const missingProfile = ["start", "switch", "preview", "all", "reset"].map(action => [action, "--workspace", __filename]);
+  for (const args of [[], ["--help"], ["--unknown"], ["start"], ...missingProfile]) {
     await assert.rejects(promisify(execFile)(process.execPath, ["out/cli.js", ...args]), error => {
       assert.equal(error.code, 2);
       assert.equal(error.stdout, "");

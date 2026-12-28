@@ -17,7 +17,9 @@ async function main() {
   } catch { return usage(); }
   const { positionals, values } = parsed;
   const [action] = positionals;
-  if (positionals.length !== 1 || !["status","profiles","start","switch","disconnect","stop","preview","all","reset"].includes(action)) {
+  const id = values.profile;
+  const needsProfile = ["start", "switch", "preview", "all", "reset"].includes(action);
+  if (positionals.length !== 1 || (needsProfile ? !id : !["status", "profiles", "disconnect", "stop"].includes(action))) {
     return usage();
   }
   const control = new Control(values.workspace ?? process.cwd());
@@ -36,8 +38,6 @@ async function main() {
     await control.request(action);
     return { state: action === "stop" ? "stopped" : "disconnected" };
   }
-  const id = values.profile;
-  if (!id) return usage();
   if (action === "start" || action === "switch") {
     await control.ensure();
     await control.request(action, id);

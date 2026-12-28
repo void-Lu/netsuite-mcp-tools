@@ -131,6 +131,7 @@ describe("workspace port and OAuth-session isolation", () => {
       accountId: "1234567-sb1",
       totalCount: 2
     });
+    expect(healthCheck.listTargetTools).toHaveBeenCalledOnce();
     expect(await readFile(store.paths.environmentFile, "utf8")).toBe(before);
     expect(proxy.invalidateToolsConfig).not.toHaveBeenCalled();
   });

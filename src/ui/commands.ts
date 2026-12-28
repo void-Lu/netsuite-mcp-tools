@@ -29,7 +29,7 @@ interface AgentPickItem extends vscode.QuickPickItem {
 }
 
 interface CustomToolsModePickItem extends vscode.QuickPickItem {
-  value: "all" | "candidates" | "manual" | "preview";
+  value: "all" | "candidates" | "manual";
 }
 
 export function registerCommands(
@@ -108,6 +108,11 @@ async function showActionMenu(
       items.push({ label: "生成 Agent 配置", action: () => generateClientConfig(manager, store, configWriter) });
       items.push({ label: "断开连接", action: () => disconnect(manager, refreshStatus) });
       items.push({
+        label: "预览当前账号 /all 可用 tools",
+        description: "零数据探测当前 Role 可见工具，确认后再决定切换",
+        action: () => previewAllTools(manager, state.activeProfileId, refreshStatus)
+      });
+      items.push({
         label: "添加 custom tools",
         description: toolsConfig.toolsMode === "all" ? "当前：全部 tools" : `当前：${toolsConfig.suiteApps.length} 个 SuiteApp`,
         action: () => addCustomTools(manager, refreshStatus)
@@ -135,6 +140,46 @@ async function showActionMenu(
   }
 }
 
+async function previewAllTools(manager: ProfileManager, profileId: string, refreshStatus: () => Promise<void>): Promise<void> {
+  if (manager.getActiveProfileId() !== profileId || !manager.isConnected(profileId)) {
+    void vscode.window.showWarningMessage("当前连接已变化，请重新打开菜单。");
+    return;
+  }
+  const preview = await vscode.window.withProgress(
+    { location: vscode.ProgressLocation.Notification, title: "正在预览当前账号 /all 可用 tools…" },
+    () => manager.previewAllTools(profileId)
+  );
+  const switchItem = { label: "$(arrow-swap) 切换为全部 tools（/services/mcp/v1/all）", description: "立即启用当前账号全部可见工具", action: "switch" as const };
+  const previewItems: Array<vscode.QuickPickItem & ({ action: "copy"; name: string } | { action?: "switch" })> = [];
+  if (preview.currentToolsMode !== "all") previewItems.push(switchItem, { label: "", kind: vscode.QuickPickItemKind.Separator });
+  if (!preview.customTools.length && !preview.standardTools.length) {
+    previewItems.push({ label: "$(info) 当前账号/Role 在 /all 下未返回可用工具", detail: "检查 SuiteApp 安装、<exposetoaiconnector> 与 Role 权限。" });
+  }
+  if (preview.customTools.length) {
+    previewItems.push({ label: `Custom Tools（非 ns_ 前缀，共 ${preview.customTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
+    previewItems.push(...preview.customTools.map((tool) => ({ label: tool.name, action: "copy" as const, name: tool.name, description: "自定义工具", detail: tool.description })));
+  }
+  if (preview.standardTools.length) {
+    previewItems.push({ label: `标准 MCP Tools（ns_ 前缀，共 ${preview.standardTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
+    previewItems.push(...preview.standardTools.map((tool) => ({ label: tool.name, action: "copy" as const, name: tool.name, description: "标准工具", detail: tool.description })));
+  }
+  const picked = await vscode.window.showQuickPick(previewItems, {
+    title: `NetSuite /all 可用工具预览（共 ${preview.totalCount} 项：自定义 ${preview.customTools.length} / 标准 ${preview.standardTools.length}）`,
+    placeHolder: "点击或按回车复制工具名，Esc 退出"
+  });
+  if (picked?.action === "switch") {
+    await switchToAllToolsAndNotify(manager, profileId, refreshStatus);
+  } else if (picked?.action === "copy") {
+    try {
+      await vscode.env.clipboard.writeText(picked.name);
+    } catch {
+      void vscode.window.showErrorMessage("复制失败，请重新打开预览后重试");
+      return;
+    }
+    void vscode.window.showInformationMessage(`已复制 ${picked.name}`);
+  }
+}
+
 async function addCustomTools(manager: ProfileManager, refreshStatus: () => Promise<void>): Promise<void> {
   const selected = await pickProfile(manager, "选择要添加 custom tools 的连接", (summary) => summary.profile.status === "verified" && manager.isConnected(summary.profile.id));
   if (!selected) return;
@@ -150,8 +195,7 @@ async function addCustomTools(manager: ProfileManager, refreshStatus: () => Prom
       value: "candidates"
     },
     { label: "手动输入 SuiteApp applicationId", description: "输入 com.xxx.yyy，多个以中英文逗号间隔，验证后自动记入候选", value: "manual" },
-    { label: "全部 tools", description: "/services/mcp/v1/all", value: "all" },
-    { label: "预览当前账号 /all 可用 tools", description: "零数据探测当前 Role 可见工具，确认后再决定切换", value: "preview" }
+    { label: "全部 tools", description: "/services/mcp/v1/all", value: "all" }
   ];
   const choice = await vscode.window.showQuickPick(choices, { title: "添加 custom tools" });
   if (!choice) return;
@@ -159,35 +203,6 @@ async function addCustomTools(manager: ProfileManager, refreshStatus: () => Prom
     await switchToAllToolsAndNotify(manager, selected.profile.id, refreshStatus);
     return;
   }
-  if (choice.value === "preview") {
-    const preview = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Notification, title: "正在预览当前账号 /all 可用 tools…" },
-      () => manager.previewAllTools(selected.profile.id)
-    );
-    const switchItem = { label: "$(arrow-swap) 切换为全部 tools（/services/mcp/v1/all）", description: "立即启用当前账号全部可见工具", action: "switch" };
-    const previewItems: Array<vscode.QuickPickItem & { action?: string }> = [];
-    if (preview.currentToolsMode !== "all") previewItems.push(switchItem, { label: "", kind: vscode.QuickPickItemKind.Separator });
-    if (!preview.customTools.length && !preview.standardTools.length) {
-      previewItems.push({ label: "$(info) 当前账号/Role 在 /all 下未返回可用工具", detail: "检查 SuiteApp 安装、<exposetoaiconnector> 与 Role 权限。" });
-    }
-    if (preview.customTools.length) {
-      previewItems.push({ label: `Custom Tools（非 ns_ 前缀，共 ${preview.customTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
-      previewItems.push(...preview.customTools.map((tool) => ({ label: tool.name, description: "自定义工具", detail: tool.description })));
-    }
-    if (preview.standardTools.length) {
-      previewItems.push({ label: `标准 MCP Tools（ns_ 前缀，共 ${preview.standardTools.length} 项）`, kind: vscode.QuickPickItemKind.Separator });
-      previewItems.push(...preview.standardTools.map((tool) => ({ label: tool.name, description: "标准工具", detail: tool.description })));
-    }
-    const picked = await vscode.window.showQuickPick(previewItems, {
-      title: `NetSuite /all 可用工具预览（共 ${preview.totalCount} 项：自定义 ${preview.customTools.length} / 标准 ${preview.standardTools.length}）`,
-      placeHolder: "展示当前 Role 在 /all 下可见的工具名（含 SuiteApp 与 ACP 工具，不代表 SuiteApp ID）"
-    });
-    if (picked?.action === "switch") {
-      await switchToAllToolsAndNotify(manager, selected.profile.id, refreshStatus);
-    }
-    return;
-  }
-
   let input: string | readonly string[] | undefined;
   if (choice.value === "candidates") {
     const visible = toolsMode === "all" ? candidates : candidates.filter((candidate) => !candidate.inSuiteApps);

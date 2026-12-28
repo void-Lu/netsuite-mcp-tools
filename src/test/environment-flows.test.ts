@@ -15,6 +15,8 @@ import { registerCommands } from "../ui/commands";
 import { connectProfile, openEnvironmentFile, openEnvironmentManager, runCreateEnvironmentWizard } from "../ui/environment-flows";
 
 const vscodeWindow = vi.hoisted(() => ({
+  writeText: vi.fn(),
+  showErrorMessage: vi.fn(),
   createInputBox: vi.fn(),
   showInformationMessage: vi.fn(),
   showInputBox: vi.fn(),
@@ -26,6 +28,7 @@ const vscodeWindow = vi.hoisted(() => ({
 }));
 
 vi.mock("vscode", () => ({
+  env: { clipboard: { writeText: vscodeWindow.writeText } },
   ThemeIcon: class {},
   ProgressLocation: { Notification: 1 },
   QuickPickItemKind: { Separator: -1 },
@@ -150,6 +153,99 @@ describe("environment creation wizard", () => {
     await wizard;
 
     expect(vscodeWindow.showInformationMessage).toHaveBeenCalledWith(expect.stringContaining("1234567"));
+  });
+});
+
+describe("connected tools preview", () => {
+  const label = "预览当前账号 /all 可用 tools";
+  const custom = "$(arrow-swap) 切换为全部 tools（/services/mcp/v1/all）";
+
+  async function menu(mode: "suiteapps" | "all" = "suiteapps", entry = label, connected = true) {
+    const { store, manager } = await workspace();
+    const { profile } = await store.createEnvironment({ accountId: "7654321-sb1", environmentType: "sandbox", clientId: "client" });
+    await store.markVerified(profile.id);
+    const config = { ...await manager.getToolsConfig(), toolsMode: mode };
+    vi.spyOn(manager, "getToolsConfig").mockResolvedValue(config);
+    vi.spyOn(manager, "getActiveProfileId").mockReturnValue(profile.id);
+    vi.spyOn(manager, "isConnected").mockReturnValue(connected);
+    const history = vi.spyOn(manager, "listSuiteAppCandidates");
+    const preview = vi.spyOn(manager, "previewAllTools").mockResolvedValue({
+      accountId: "7654321-sb1", currentToolsMode: mode, totalCount: 2,
+      customTools: [{ name: custom, category: "custom", description: "detail" }],
+      standardTools: [{ name: "ns_getRecord", category: "standard" }]
+    });
+    const switchMode = vi.spyOn(manager, "switchToAllTools").mockResolvedValue({ config, toolCount: 2 });
+    const refresh = vi.fn();
+    registerCommands({ subscriptions: [] } as never, manager, store, undefined as never, refresh, async () =>
+      connected ? { kind: "connected", profiles: [], activeProfileId: profile.id } : { kind: "unconfigured", hasValidConfig: false, profiles: [] });
+    vscodeWindow.showQuickPick.mockImplementationOnce((items: { label: string }[]) => items.find(item => item.label === entry));
+    return { manager, profile, history, preview, switchMode, refresh, open: vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")! };
+  }
+
+  it.each(["suiteapps", "all"] as const)("copies only the raw name and closes in %s", async mode => {
+    const { open, history, preview, profile, switchMode, refresh } = await menu(mode);
+    const name = mode === "all" ? "ns_getRecord" : custom;
+    vscodeWindow.showQuickPick.mockImplementationOnce((rows: { action?: string; label: string }[]) => {
+      expect(rows.filter(row => row.action === "switch")).toHaveLength(mode === "all" ? 0 : 1);
+      return rows.find(row => row.action === "copy" && row.label === name);
+    });
+    await open();
+    const [main, list] = vscodeWindow.showQuickPick.mock.calls;
+    const labels = main[0].map((item: { label: string }) => item.label);
+    const index = labels.indexOf("断开连接");
+    expect(labels.slice(index, index + 3)).toEqual(["断开连接", label, "添加 custom tools"]);
+    expect(labels.lastIndexOf(label)).toBe(index + 1);
+    expect(list[1].placeHolder).toBe("点击或按回车复制工具名，Esc 退出");
+    expect(preview).toHaveBeenCalledWith(profile.id);
+    expect(history).not.toHaveBeenCalled();
+    expect(vscodeWindow.writeText).toHaveBeenCalledExactlyOnceWith(name);
+    expect(vscodeWindow.showInformationMessage).toHaveBeenCalledWith(`已复制 ${name}`);
+    expect(vscodeWindow.showQuickPick).toHaveBeenCalledTimes(2);
+    expect(switchMode).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("keeps three add actions", async () => {
+    const { open } = await menu("suiteapps", "添加 custom tools");
+    await open();
+    expect(vscodeWindow.showQuickPick.mock.calls[1][0].map((row: { value: string }) => row.value)).toEqual(["candidates", "manual", "all"]);
+  });
+
+  it("hides preview when disconnected", async () => {
+    const { open } = await menu("suiteapps", label, false);
+    await open();
+    expect(vscodeWindow.showQuickPick.mock.calls[0][0]).not.toContainEqual(expect.objectContaining({ label }));
+  });
+
+  it("rejects a stale connection", async () => {
+    const { open, manager, preview } = await menu();
+    vi.mocked(manager.getActiveProfileId).mockReturnValue("other");
+    await open();
+    expect(preview).not.toHaveBeenCalled();
+    expect(vscodeWindow.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining("重新打开菜单"));
+  });
+
+  it.each(["cancel", "separator", "empty", "failure", "switch"])("handles %s", async action => {
+    const { open, preview, switchMode, refresh, profile } = await menu();
+    if (action === "empty") preview.mockResolvedValue({ accountId: "7654321-sb1", currentToolsMode: "suiteapps", totalCount: 0, customTools: [], standardTools: [] });
+    if (action === "failure") vscodeWindow.writeText.mockRejectedValueOnce(new Error("blocked"));
+    vscodeWindow.showQuickPick.mockImplementationOnce((rows: { action?: string; kind?: number }[]) => {
+      if (action === "cancel") return undefined;
+      if (action === "separator") return rows.find(row => row.kind === -1);
+      if (action === "empty") return rows.at(-1);
+      if (action === "switch") return rows[0];
+      return rows.find(row => row.action === "copy");
+    });
+    await open();
+    expect(vscodeWindow.showQuickPick).toHaveBeenCalledTimes(2);
+    expect(vscodeWindow.writeText).toHaveBeenCalledTimes(action === "failure" ? 1 : 0);
+    expect(refresh).toHaveBeenCalledTimes(action === "switch" ? 1 : 0);
+    if (action === "switch") expect(switchMode).toHaveBeenCalledExactlyOnceWith(profile.id);
+    else {
+      expect(switchMode).not.toHaveBeenCalled();
+      expect(vscodeWindow.showInformationMessage).not.toHaveBeenCalled();
+    }
+    if (action === "failure") expect(vscodeWindow.showErrorMessage).toHaveBeenCalledWith("复制失败，请重新打开预览后重试");
   });
 });
 

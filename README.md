@@ -2,7 +2,7 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.4.1**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.4.2**。版本变更详见 `CHANGELOG.md`。
 
 > 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration；授权码、PKCE verifier 与 state 仅在当前 VS Code Extension Host 内存中存在。OAuth token 由 VS Code SecretStorage 持久化，不写入项目文件或日志。
 
@@ -41,7 +41,7 @@ VS Code SecretStorage 持久化加密 OAuth 凭据。断开连接只停止当前
 
 状态栏看板负责新增、编辑和删除环境配置。它会自动规范化 Account ID、保持环境键和值一致，并在录入 Client ID 时显示精确 Redirect URI。每个工作区最多一个 production 环境；已有 production 时请在管理菜单中编辑。`environment.json` 可随项目共享，日常配置不需要手动编辑；看板末尾保留高级打开入口。
 
-已连接看板在 **断开连接** 下方提供 **添加 custom tools**、**移除 tools** 和 **初始化 tools 列表**。添加 custom tools 提供候选 SuiteApps 多选、手动输入、全部 tools 和 `/all` 可用工具预览；候选来源包括内置标准工具、当前项目历史和本机历史。预览按自定义工具与标准工具分组，只读查看；用户可从预览顶部切换为全部 tools。新添加的 SuiteApp 会在目标检查成功后记入项目共享 `knownSuiteApps` 和本机候选历史。每次更新后，请在 Agent 客户端刷新或重连 MCP 以重新发现工具。
+已连接看板在 **断开连接** 下方依次提供 **预览当前账号 /all 可用 tools**、**添加 custom tools**、**移除 tools**（仅 SuiteApps 模式） 和 **初始化 tools 列表**。添加 custom tools 提供候选 SuiteApps 多选、手动输入和全部 tools；候选来源包括内置标准工具、当前项目历史和本机历史。预览按自定义工具与标准工具分组，点击或按回车复制纯工具名并关闭列表，Esc 退出。仅 SuiteApps 模式可从预览顶部切换为全部 tools。新添加的 SuiteApp 会在目标检查成功后记入项目共享 `knownSuiteApps` 和本机候选历史。每次更新后，请在 Agent 客户端刷新或重连 MCP 以重新发现工具。
 
 ## 安装 VSIX
 

@@ -119,12 +119,8 @@ export class ProfileManager {
     }
     const toolsConfig = await this.store.getToolsConfig();
     const endpoints = buildNetSuiteEndpoints(found.environment.accountId, toolsConfig);
-    const health = await this.oauthClient.preserveSessionOnFailure(profileId, async () => {
-      await this.oauthClient.authorize(found.profile, endpoints, redirectUri, openBrowser);
-      const result = await this.healthCheck.verify(found.profile, endpoints);
-      await this.checkBinding(found);
-      return result;
-    });
+    const health = await this.verifyBinding(found, endpoints, () =>
+      this.oauthClient.authorize(found.profile, endpoints, redirectUri, openBrowser));
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
@@ -172,8 +168,7 @@ export class ProfileManager {
    */
   public async verify(profileId: string): Promise<ProfileVerificationResult> {
     const found = await this.requireProfile(profileId);
-    const health = await this.healthCheck.verify(found.profile, buildNetSuiteEndpoints(found.environment.accountId, await this.store.getToolsConfig()));
-    await this.checkBinding(found);
+    const health = await this.verifyBinding(found, buildNetSuiteEndpoints(found.environment.accountId, await this.store.getToolsConfig()));
     const verified = await this.store.markVerified(profileId);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();
@@ -449,17 +444,27 @@ export class ProfileManager {
     if (!this.hasAnyActiveSession() && !this.oauthClient.hasPendingAuthorizations()) await this.proxy.stop();
   }
 
-  private async checkBinding(found: ProfileSummary): Promise<void> {
-    const current = await this.requireProfile(found.profile.id);
-    if (!sameSnapshot(sessionSnapshot(found.environment, found.profile), current.environment, current.profile)) {
-      this.invalidateSession(found.profile.id);
-      throw new NetSuiteMcpError("environment-changed", "授权期间配置已更改，请重试。");
+  private async verifyBinding(found: ProfileSummary, endpoints: ReturnType<typeof buildNetSuiteEndpoints>, authorize?: () => Promise<unknown>): Promise<HealthCheckResult> {
+    const verify = async () => {
+      if (authorize) await authorize();
+      const health = await this.healthCheck.verify(found.profile, endpoints);
+      const current = await this.requireProfile(found.profile.id);
+      if (!sameSnapshot(sessionSnapshot(found.environment, found.profile), current.environment, current.profile)) {
+        throw new NetSuiteMcpError("environment-changed", "授权期间配置已更改，请重试。");
+      }
+      return health;
+    };
+    try {
+      return await (authorize ? this.oauthClient.preserveSessionOnFailure(found.profile.id, verify) : verify());
+    } catch (error) {
+      // Roll back the browser write before retiring the old binding's generation.
+      if (error instanceof NetSuiteMcpError && error.code === "environment-changed") this.invalidateSession(found.profile.id);
+      throw error;
     }
   }
 
   private async verifyAndActivate(found: ProfileSummary, endpoints: ReturnType<typeof buildNetSuiteEndpoints>): Promise<ProfileVerificationResult> {
-    const health = await this.healthCheck.verify(found.profile, endpoints);
-    await this.checkBinding(found);
+    const health = await this.verifyBinding(found, endpoints);
     const verified = found.profile.status === "verified" ? found.profile : await this.store.markVerified(found.profile.id);
     await this.portManager.recordSuccessfulConnection();
     await this.ensureProxyStarted();

@@ -17,6 +17,7 @@ export interface Status {
   warning?: string;
   pid?: number;
   revision?: number;
+  authorizationId?: string;
   profiles: ProfileSummary[];
 }
 

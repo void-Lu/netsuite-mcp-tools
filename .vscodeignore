@@ -19,6 +19,7 @@ out/test/**
 out/security/**
 vitest.config.*
 eslint.config.*
+*.tgz
 
 out/cli.js
 out/daemon.js

@@ -41,7 +41,18 @@ export interface AuthorizationCallbackResult {
 
 export type AuthorizationBrowserOpener = (authorizationUrl: string) => Promise<boolean>;
 
+interface AuthorizationWrite {
+  snapshot?: {
+    generation: number;
+    cached?: TokenValue;
+    unsaved: boolean;
+    persisted?: string;
+    written: TokenValue;
+  };
+}
+
 interface PendingAuthorization {
+  write?: AuthorizationWrite;
   state: string;
   profileId: string;
   clientId: string;
@@ -65,6 +76,7 @@ export class OAuthClient {
   private readonly cache = new Map<string, TokenValue>();
   private readonly inFlight = new Map<string, Promise<TokenValue>>();
   private readonly pendingAuthorizations = new Map<string, PendingAuthorization>();
+  private readonly authorizationWrites = new Map<string, AuthorizationWrite>();
   private readonly generation = new Map<string, number>();
   private readonly secretTails = new Map<string, Promise<unknown>>();
 
@@ -93,45 +105,49 @@ export class OAuthClient {
     openBrowser: AuthorizationBrowserOpener
   ): Promise<AccessTokenWithMetadata> {
     const request = this.beginAuthorization(profile, endpoints, redirectUri);
+    void this.launchBrowser(request.authorizationUrl, openBrowser);
+    return request.completion;
+  }
+
+  private async launchBrowser(url: string, openBrowser: AuthorizationBrowserOpener): Promise<void> {
     try {
-      if (!await openBrowser(request.authorizationUrl)) {
-        this.rejectAuthorization(request.authorizationUrl, new NetSuiteMcpError(
+      if (!await openBrowser(url)) {
+        this.rejectAuthorization(url, new NetSuiteMcpError(
           "authorization-browser-not-opened",
           "无法打开本机浏览器以完成 NetSuite 授权。请检查默认浏览器后重试。"
         ));
       }
-      return await request.completion;
     } catch (error) {
-      this.rejectAuthorization(request.authorizationUrl, error instanceof Error ? error : new Error("OAuth 授权未完成。"));
-      throw error;
+      this.rejectAuthorization(url, error instanceof Error ? error : new Error("OAuth 授权未完成。"));
     }
   }
 
   public async preserveSessionOnFailure<T>(profileId: string, operation: () => Promise<T>): Promise<T> {
-    const snapshot = await this.exclusive(profileId, async () => ({
-      generation: this.currentGeneration(profileId),
-      cached: this.cache.get(profileId),
-      unsaved: this.unsaved.has(profileId),
-      persisted: await this.tokenStore?.get(profileId)
-    })).catch((error: unknown) => {
-      throw new NetSuiteMcpError("token-secret-read-failed", "无法安全保留当前连接凭据，未开始重新授权。", error);
-    });
+    const write: AuthorizationWrite = {};
+    this.authorizationWrites.set(profileId, write);
     try {
       return await operation();
     } catch (error) {
+      const snapshot = write.snapshot;
+      if (!snapshot) throw error;
       try {
         await this.exclusive(profileId, async () => {
+          if (snapshot.generation !== this.currentGeneration(profileId) || !matchesAuthorizationWrite(this.cache.get(profileId), snapshot.written)) return;
           try {
             if (this.tokenStore) {
               const current = await this.tokenStore.get(profileId);
-              if (current !== snapshot.persisted) {
+              if (snapshot.generation !== this.currentGeneration(profileId)) return;
+              if (current !== undefined && current !== snapshot.persisted && matchesAuthorizationWrite(parsePersistedToken(current), snapshot.written)) {
                 if (snapshot.persisted === undefined) await this.tokenStore.delete(profileId);
                 else await this.tokenStore.set(profileId, snapshot.persisted);
               }
             }
-            if (!snapshot.unsaved) this.unsaved.delete(profileId);
           } finally {
-            if (snapshot.generation === this.currentGeneration(profileId)) this.restoreCachedSession(profileId, snapshot.cached);
+            if (snapshot.generation === this.currentGeneration(profileId)) {
+              if (snapshot.unsaved) this.unsaved.add(profileId);
+              else this.unsaved.delete(profileId);
+              this.restoreCachedSession(profileId, snapshot.cached);
+            }
           }
         });
       } catch {
@@ -139,6 +155,8 @@ export class OAuthClient {
         await this.note("token_rollback_failed", profileId);
       }
       throw error;
+    } finally {
+      if (this.authorizationWrites.get(profileId) === write) this.authorizationWrites.delete(profileId);
     }
   }
 
@@ -181,6 +199,7 @@ export class OAuthClient {
       rejectCompletion = reject;
     });
     const pending: PendingAuthorization = {
+      write: this.authorizationWrites.get(profile.id),
       state,
       profileId: profile.id,
       clientId,
@@ -392,6 +411,10 @@ export class OAuthClient {
     return this.pendingAuthorizations.size > 0;
   }
 
+  public cancelAuthorization(profileId: string): void {
+    this.cancelPending(profileId, new NetSuiteMcpError("authorization-cancelled", "已取消 NetSuite 授权。"));
+  }
+
   private async getAccessTokenValue(profile: ConnectionProfile, endpoints: NetSuiteEndpoints): Promise<TokenValue> {
     const cached = this.cache.get(profile.id);
     if (cached && cached.expiresAt - TOKEN_REFRESH_SKEW_MS > Date.now()) {
@@ -537,8 +560,21 @@ export class OAuthClient {
       if (!this.pendingAuthorizations.has(pending.state) || pending.generation !== this.currentGeneration(pending.profileId)) {
         return false;
       }
+      // The active session can rotate its refresh token while the browser is open.
+      if (pending.write) {
+        const { profileId, generation } = pending;
+        let persisted: string | undefined;
+        try { persisted = await this.tokenStore?.get(profileId); }
+        catch (error) {
+          throw new NetSuiteMcpError("token-secret-read-failed", "无法安全保留当前连接凭据，未写入新授权。", error);
+        }
+        if (!this.pendingAuthorizations.has(pending.state) || generation !== this.currentGeneration(profileId)) return false;
+        pending.write.snapshot = {
+          generation, persisted, cached: this.cache.get(profileId), unsaved: this.unsaved.has(profileId), written: token
+        };
+      }
       await this.writeToken(pending.profileId, token);
-      return true;
+      return this.pendingAuthorizations.has(pending.state);
     });
   }
 
@@ -672,6 +708,12 @@ export function parsePersistedToken(raw: string): PersistedToken | undefined {
     expiresAt: record.expiresAt,
     ...(typeof record.refreshToken === "string" ? { refreshToken: record.refreshToken } : {})
   };
+}
+
+// A health-check 401 expires this write without rotating either credential.
+function matchesAuthorizationWrite(current: PersistedToken | undefined, written: PersistedToken): boolean {
+  return current?.accessToken === written.accessToken && current.refreshToken === written.refreshToken &&
+    (current.expiresAt === written.expiresAt || current.expiresAt === 0);
 }
 
 function tokenReusable(expiresAt: number, now = Date.now()): boolean {

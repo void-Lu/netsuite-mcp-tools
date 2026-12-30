@@ -2,13 +2,13 @@
 
 用于 Windows 本机 VS Code 的内部扩展：它通过 NetSuite OAuth 2.0 **Authorization Code + PKCE** 在系统默认浏览器中授权，在本机提供 Streamable HTTP MCP 代理，并为 VS Code Copilot、Claude Code、Codex CLI、Cline 与 Antigravity 生成无凭据的本地 MCP 配置。
 
-当前版本：**v0.5.0**。版本变更详见 `CHANGELOG.md`。
+当前版本：**v0.5.1**。版本变更详见 `CHANGELOG.md`。
 
 > 这不是 M2M 或 mTLS 客户端证书代理。扩展使用 NetSuite Public Client Integration；授权码、PKCE verifier 与 state 仅在独立后台内存中存在。OAuth token 由 Windows DPAPI 持久化，不写入项目文件或日志。
 
 ## Windows 后台与 CLI
 
-在本机安装 Node.js 22 或 24（默认位置 `%ProgramFiles%\nodejs\node.exe`）并保留 Windows PowerShell 5.1。先停止旧代理，再用 `npm install -g ./netsuite-mcp-tools-0.5.0.tgz` 安装配套内部包，使用默认前缀 `%APPDATA%\npm`。构建内部包可执行 `npm run compile` 和 `npm pack`。插件仅从上述固定位置启动后台，请使用受信任的本地单文件夹。旧版 SecretStorage 不导出，首次连接需重新授权。升级或回退前执行 `stop`。
+在本机安装 Node.js 22 或 24（默认位置 `%ProgramFiles%\nodejs\node.exe`）并保留 Windows PowerShell 5.1。先停止旧代理，再用 `npm install -g ./netsuite-mcp-tools-0.5.1.tgz` 安装配套内部包，使用默认前缀 `%APPDATA%\npm`。构建内部包可执行 `npm run compile` 和 `npm pack`。插件仅从上述固定位置启动后台，请使用受信任的本地单文件夹。旧版 SecretStorage 不导出，首次连接需重新授权。升级或回退前执行 `stop`。
 
 在工作区运行以下命令，或追加 `--workspace "C:\项目目录"`。无需打开 VS Code。CLI 使用 profiles 输出的档案 ID，启动或切换前核实目标账号及环境。
 

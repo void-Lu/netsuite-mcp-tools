@@ -78,6 +78,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let activationFailure: NeedsFixReason | undefined;
 
   const computeState = async (): Promise<BarState> => {
+    if (current?.state === "authorizing") {
+      const id = current.authorizationId;
+      return { kind: "authorizing", cancel: async () => {
+        if (!id) throw new Error("请升级并重启 NetSuite MCP 后台以支持取消授权。");
+        await control.request("cancelAuthorization", id);
+      } };
+    }
     if (activationFailure) {
       return { kind: "needsFix", reason: activationFailure };
     }
@@ -102,6 +109,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     });
     if (ticket !== sequence) return;
     switch (state.kind) {
+      case "authorizing":
+        statusBar.text = "$(sync~spin) NetSuite MCP：授权中";
+        statusBar.tooltip = "点击取消本次 NetSuite 授权。";
+        break;
       case "needsFix":
         statusBar.text = "$(error) NetSuite MCP：需要修复";
         statusBar.tooltip = state.reason.kind === "environment" ? "environment.json 损坏或格式异常。点击查看修复选项。" : "本地代理未启动。点击重试或查看诊断日志。";
@@ -128,7 +139,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     void render(ticket).then(() => {
       if (ticket !== sequence) return;
       if (!current && !activationFailure) statusBar.text = "$(debug-disconnect) NetSuite MCP：后台离线";
-      if (current?.state === "authorizing") statusBar.text = "$(sync~spin) NetSuite MCP：授权中";
       if (current?.state === "login-required") statusBar.text = "$(key) NetSuite MCP：需登录";
       if (current?.state === "error") statusBar.text = "$(error) NetSuite MCP：连接异常";
     });

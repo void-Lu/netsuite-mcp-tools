@@ -109,7 +109,10 @@ test("Windows daemon, independent clients and protected storage", {
           callback.searchParams.set("state",query.get("state"));
           callback.searchParams.set("code","fake-code");
           const child = new (require("node:events").EventEmitter)();
-          setImmediate(() => { child.emit("spawn"); void localFetch(callback, {headers:{origin:"null"}}); });
+          setImmediate(() => {
+            child.emit("spawn");
+            if (!require("node:fs").existsSync(__dirname+"/hold")) void localFetch(callback, {headers:{origin:"null"}});
+          });
           return child;
         }
         return Reflect.apply(fn,self,args);
@@ -153,7 +156,32 @@ test("Windows daemon, independent clients and protected storage", {
   assert.equal((await cli(...edit,"--yes")).credentialsInvalidated,true);
   await cli("delete","--profile",created.id,"--yes");
   assert.equal((await store.reload()).environments["1234567-sb4"],undefined);
+  async function cancelBrowserWait(action, staleId) {
+    await writeFile(join(root,"hold"), "");
+    const cancelled = assert.rejects(client.request(action,a), { code:"authorization-cancelled" });
+    let pending;
+    for (let i = 0; i < 200; i++) {
+      pending = await other.status();
+      if (pending.state === "authorizing") break;
+      await delay(50);
+    }
+    assert.ok(pending.authorizationId);
+    await assert.rejects(other.request("authorize",a), { code:"connection-busy" });
+    await other.request("cancelAuthorization", staleId);
+    assert.equal((await other.status()).authorizationId, pending.authorizationId);
+    await other.request("cancelAuthorization", pending.authorizationId);
+    await cancelled;
+    await rm(join(root,"hold"));
+    return pending.authorizationId;
+  }
+  const staleId = await cancelBrowserWait("start", "stale");
+  assert.equal((await other.status()).state, "disconnected");
+  assert.equal((await other.status()).listening, false);
   await Promise.all([client.request("start",a),other.request("start",a)]);
+  const beforeCancel = await secrets.get(a);
+  await cancelBrowserWait("authorize", staleId);
+  assert.equal((await other.status()).state, "connected");
+  assert.equal((await secrets.get(a)) === beforeCancel, true);
   const status = await cli("status");
   assert.equal(status.active,a);
   const calls = (await readFile(join(root,"calls"),"utf8")).trim().split("\n");

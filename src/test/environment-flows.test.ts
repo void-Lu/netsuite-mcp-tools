@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InputBox, InputBoxOptions } from "vscode";
 import { EnvironmentStore } from "../config/environment-store";
 import { OAuthClient } from "../net/oauth-client";
+import { NetSuiteMcpError } from "../domain/types";
 import { HealthCheckService } from "../services/health-check";
 import { PortManager } from "../services/port-manager";
 import { ProfileManager } from "../services/profile-manager";
@@ -49,6 +50,24 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it("offers cancellation while authorizing and leaves the wait intact on dismissal", async () => {
+  const { store, manager } = await workspace();
+  const cancel = vi.fn(), refresh = vi.fn();
+  registerCommands({ subscriptions: [] } as never, manager, store, undefined as never, refresh,
+    async () => ({ kind: "authorizing", cancel }));
+  const click = vscodeWindow.registeredCommands.get("netsuiteMcp.statusBarClick")!;
+  await click();
+  expect(cancel).not.toHaveBeenCalled();
+  vscodeWindow.showQuickPick.mockResolvedValueOnce("取消本次授权");
+  await click();
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(refresh).toHaveBeenCalledOnce();
+  cancel.mockRejectedValueOnce(new NetSuiteMcpError("authorization-cancelled", "已取消"));
+  vscodeWindow.showQuickPick.mockResolvedValueOnce("取消本次授权");
+  await click();
+  expect(vscodeWindow.showErrorMessage).not.toHaveBeenCalled();
 });
 
 describe("environment creation wizard", () => {

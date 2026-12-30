@@ -1,4 +1,5 @@
 import { watchFile, unwatchFile } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join, basename } from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -86,6 +87,7 @@ export function daemon(rootPath: string) {
   let revision = 0;
   let stopping = false;
   let failure = false;
+  let connection: { action: string; profileId: string; id: string; result: Promise<unknown> } | undefined;
   const events = new EventEmitter();
   function notify() {
     revision++;
@@ -118,6 +120,7 @@ export function daemon(rootPath: string) {
     const active = id && manager.isConnected(id) && proxy.isListening() ? id : undefined;
     return { revision, profiles, pid: process.pid, listening: proxy.isListening(), active,
       url: active ? proxy.getUrl(active) : undefined,
+      authorizationId: oauth.hasPendingAuthorizations() ? connection?.id : undefined,
       state: oauth.hasPendingAuthorizations() ? "authorizing" : active ? "connected" :
         failure ? "error" : id ? "login-required" : "disconnected",
       warning: [active && oauth.unsaved.has(active) && "凭据未能安全保存，重启需登录",
@@ -223,7 +226,7 @@ export function daemon(rootPath: string) {
           return result;
         } catch (error) {
           await sync();
-          failure = true;
+          failure = !(error instanceof NetSuiteMcpError && error.code === "authorization-cancelled");
           throw error;
         }
       }
@@ -248,6 +251,29 @@ export function daemon(rootPath: string) {
     }
     if (action === "watch" || action === "status") return status();
     if (action === "profiles") return manager.listProfiles();
+    // Cancellation must bypass the queue held by the browser wait.
+    if (action === "cancelAuthorization") {
+      if (connection && args[0] === connection.id && oauth.hasPendingAuthorizations()) {
+        oauth.cancelAuthorization(connection.profileId);
+        try { await connection.result; }
+        catch (error) {
+          if (!(error instanceof NetSuiteMcpError && error.code === "authorization-cancelled")) throw error;
+        }
+      }
+      return;
+    }
+    if (["start", "switch", "authorize"].includes(action)) {
+      const [profileId] = args;
+      check(typeof profileId === "string");
+      if (connection) {
+        if (action === "start" && connection.action === action && connection.profileId === profileId) return connection.result;
+        throw new NetSuiteMcpError("connection-busy", "已有连接操作正在进行，请等待完成或取消当前授权。");
+      }
+      const result = serial(() => command(action, args));
+      connection = { action, profileId, id: randomUUID(), result };
+      try { return await result; }
+      finally { connection = undefined; }
+    }
     if (action === "stop") stopping = true;
     if ((action === "stop" || action === "disconnect") && oauth.hasPendingAuthorizations()) await oauth.clear();
     return serial(() => command(action, args));

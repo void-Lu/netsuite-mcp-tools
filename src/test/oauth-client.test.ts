@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { ConnectionProfile } from "../domain/types";
 import { buildNetSuiteEndpoints } from "../net/endpoints";
+import { HealthCheckService } from "../services/health-check";
 import { OAuthClient, parsePersistedToken, serializePersistedToken, tokenSecretKey, TokenSecretStore } from "../net/oauth-client";
 
 const profile: ConnectionProfile = {
@@ -98,6 +99,25 @@ describe("OAuthClient", () => {
     expect(refreshInit?.headers).not.toHaveProperty("authorization");
   });
 
+  it("settles browser launch failure and a subsequent unattended authorization", async () => {
+    const client = new OAuthClient(vi.fn<typeof fetch>());
+    const endpoints = buildNetSuiteEndpoints("1234567-sb1");
+    await expect(client.authorize(profile, endpoints, redirectUri, async () => {
+      throw new Error("spawn failed");
+    })).rejects.toThrow("spawn failed");
+    expect(client.hasPendingAuthorizations()).toBe(false);
+    vi.useFakeTimers();
+    try {
+      const request = client.beginAuthorization(profile, endpoints, redirectUri);
+      const expired = expect(request.completion).rejects.toMatchObject({ code: "authorization-timed-out" });
+      await vi.advanceTimersByTimeAsync(600_000);
+      await expired;
+      expect(client.hasPendingAuthorizations()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("requires browser authorization before the proxy can obtain a token", async () => {
     const client = new OAuthClient(vi.fn<typeof fetch>());
     await expect(client.getAccessToken(profile, buildNetSuiteEndpoints("1234567-sb1"))).rejects.toMatchObject({ code: "authorization-required" });
@@ -129,6 +149,63 @@ describe("persisted OAuth tokens", () => {
   const endpoints = buildNetSuiteEndpoints("1234567-sb1");
   const access = "access-token-not-logged";
   const refresh = "refresh-token-not-logged";
+
+  it.each(["cancel", "clear"])("settles %s while the browser launcher is still pending", async mode => {
+    const client = new OAuthClient(tokenFetch());
+    let spawned!: (opened: boolean) => void;
+    const login = client.authorize(profile, endpoints, redirectUri, () => new Promise(resolve => { spawned = resolve; }));
+    const cancelled = expect(login).rejects.toMatchObject({ code: "authorization-cancelled" });
+    if (mode === "clear") await client.clear();
+    else client.cancelAuthorization(profile.id);
+    await cancelled;
+    spawned(true);
+    expect(client.hasPendingAuthorizations()).toBe(false);
+  });
+
+  it("keeps a concurrent refresh when the browser wait is cancelled", async () => {
+    const secrets = memorySecrets();
+    const client = new OAuthClient(vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(tokenResponse(access, refresh))
+      .mockResolvedValueOnce(tokenResponse("rotated", "rotated-refresh")), secrets);
+    await completeAuthorization(client);
+    const login = client.preserveSessionOnFailure(profile.id, () =>
+      client.authorize(profile, endpoints, redirectUri, async () => true));
+    await vi.waitFor(() => expect(client.hasPendingAuthorizations()).toBe(true));
+    await client.invalidateAccessToken(profile.id, access);
+    expect(await client.getAccessToken(profile, endpoints)).toBe("rotated");
+    const write = vi.spyOn(secrets, "set");
+    client.cancelAuthorization(profile.id);
+    await expect(login).rejects.toMatchObject({ code: "authorization-cancelled" });
+    expect(write).not.toHaveBeenCalled();
+    expect(parsePersistedToken(secrets.data.get(profile.id) ?? "")?.refreshToken).toBe("rotated-refresh");
+    expect(await client.getAccessToken(profile, endpoints)).toBe("rotated");
+  });
+
+  it("rolls back a cancelled browser write even when secret storage is still busy", async () => {
+    const original = serializePersistedToken({ accessToken: "old", refreshToken: "old-refresh", expiresAt: Date.now() + 600_000 });
+    const secrets = memorySecrets({ [profile.id]: original });
+    const client = new OAuthClient(tokenFetch(), secrets);
+    await client.restorePersistedSession(profile, endpoints);
+    let release!: () => void;
+    vi.spyOn(secrets, "set").mockImplementationOnce(async (id, value) => {
+      await new Promise<void>(resolve => { release = resolve; });
+      secrets.data.set(id, value);
+    });
+    let callback!: Promise<{ statusCode: number }>;
+    const login = client.preserveSessionOnFailure(profile.id, () =>
+      client.authorize(profile, endpoints, redirectUri, async url => {
+        const state = new URL(url).searchParams.get("state");
+        callback = client.completeAuthorizationCallback(new URL(`${redirectUri}?state=${state}&code=test`));
+        return true;
+      }));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    client.cancelAuthorization(profile.id);
+    release();
+    await expect(login).rejects.toMatchObject({ code: "authorization-cancelled" });
+    await expect(callback).resolves.toMatchObject({ statusCode: 400 });
+    expect(secrets.data.get(profile.id)).toBe(original);
+    expect(await client.getAccessToken(profile, endpoints)).toBe("old");
+  });
 
   it("builds a versioned secret key and rejects unknown token fields", () => {
     expect(tokenSecretKey("workspace-1", profile.id)).toBe(`netsuite-mcp.token.v1.workspace-1.${profile.id}`);
@@ -436,7 +513,7 @@ describe("persisted OAuth tokens", () => {
     expect(client.hasActiveSession(profile.id)).toBe(false);
   });
 
-  it("does not save an in-flight token exchange after close cancels authorization", async () => {
+  it.each(["close", "cancel"])("does not save an in-flight token exchange after %s", async mode => {
     let releaseExchange: (value: Response) => void = () => undefined;
     const fetchImplementation = vi.fn<typeof fetch>(() => new Promise<Response>((resolve) => { releaseExchange = resolve; }));
     const secrets = memorySecrets({
@@ -452,11 +529,56 @@ describe("persisted OAuth tokens", () => {
     const completing = client.completeAuthorizationCallback(callback);
     await vi.waitFor(() => expect(fetchImplementation).toHaveBeenCalledTimes(1));
 
-    await client.clear();
+    if (mode === "close") await client.clear();
+    else client.cancelAuthorization(profile.id);
     await expect(request.completion).rejects.toMatchObject({ code: "authorization-cancelled" });
     releaseExchange(tokenResponse("new-access", "new-refresh"));
     await expect(completing).resolves.toMatchObject({ statusCode: 400 });
     expect(parsePersistedToken(secrets.data.get(profile.id) ?? "")?.accessToken).toBe("kept-access");
+    expect(client.hasActiveSession(profile.id)).toBe(false);
+  });
+
+  it.each([false, true])("restores the original session after a health check 401 (unsaved=%s)", async unsaved => {
+    const original = serializePersistedToken({ accessToken: "old", refreshToken: "old-refresh", expiresAt: Date.now() + 600_000 });
+    const secrets = memorySecrets({ [profile.id]: original });
+    const client = new OAuthClient(tokenFetch(), secrets);
+    await client.restorePersistedSession(profile, endpoints);
+    if (unsaved) client.unsaved.add(profile.id);
+    const health = new HealthCheckService(client, async () => new Response(null, { status: 401 }));
+    await expect(client.preserveSessionOnFailure(profile.id, async () => {
+      await completeAuthorization(client);
+      await health.verify(profile, endpoints);
+    })).rejects.toMatchObject({ code: "mcp-health-rejected", httpStatus: 401 });
+    expect(secrets.data.get(profile.id)).toBe(original);
+    expect(await client.getAccessToken(profile, endpoints)).toBe("old");
+    expect(client.unsaved.has(profile.id)).toBe(unsaved);
+  });
+
+  it("keeps a later refresh even if the access token is unchanged and expired by a 401", async () => {
+    const secrets = memorySecrets();
+    const client = new OAuthClient(vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(tokenResponse(access, refresh))
+      .mockResolvedValueOnce(tokenResponse(access, "rotated-refresh")), secrets);
+    await expect(client.preserveSessionOnFailure(profile.id, async () => {
+      await completeAuthorization(client);
+      await client.refreshSession(profile, endpoints);
+      await client.invalidateAccessToken(profile.id, access);
+      throw new Error("verification failed");
+    })).rejects.toThrow("verification failed");
+    expect(parsePersistedToken(secrets.data.get(profile.id) ?? "")).toMatchObject({ refreshToken: "rotated-refresh", expiresAt: 0 });
+    expect(client.hasActiveSession(profile.id)).toBe(true);
+  });
+
+  it("does not recreate a deleted credential if verification fails after deletion", async () => {
+    const secrets = memorySecrets();
+    const client = new OAuthClient(tokenFetch(), secrets);
+    await completeAuthorization(client);
+    await expect(client.preserveSessionOnFailure(profile.id, async () => {
+      await completeAuthorization(client);
+      await client.deleteStoredToken(profile.id);
+      throw new Error("verification failed");
+    })).rejects.toThrow("verification failed");
+    expect(secrets.data.has(profile.id)).toBe(false);
     expect(client.hasActiveSession(profile.id)).toBe(false);
   });
 

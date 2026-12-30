@@ -16,6 +16,7 @@ export type NeedsFixReason =
   | { kind: "environment"; code: string; message: string };
 
 export type BarState =
+  | { kind: "authorizing"; cancel: () => Promise<void> }
   | { kind: "needsFix"; reason: NeedsFixReason }
   | { kind: "unconfigured"; hasValidConfig: boolean; profiles: ProfileSummary[] }
   | { kind: "connected"; profiles: ProfileSummary[]; activeProfileId: string };
@@ -68,6 +69,12 @@ async function handleStatusBarClick(
 ): Promise<void> {
   const state = await computeState();
   switch (state.kind) {
+    case "authorizing":
+      if (await vscode.window.showQuickPick(["取消本次授权"], { title: "正在等待 NetSuite 浏览器授权" })) {
+        await state.cancel();
+        await refreshStatus();
+      }
+      break;
     case "needsFix":
       await handleNeedsFixClick(state.reason, manager, store, refreshStatus, recoverFromFailure);
       break;
@@ -431,6 +438,7 @@ async function runCommand(action: () => Promise<void>): Promise<void> {
   try {
     await action();
   } catch (error) {
+    if (error instanceof NetSuiteMcpError && error.code === "authorization-cancelled") return;
     const message = error instanceof NetSuiteMcpError || error instanceof Error ? error.message : "发生未知错误。";
     await vscode.window.showErrorMessage(`NetSuite MCP：${message}`);
   }

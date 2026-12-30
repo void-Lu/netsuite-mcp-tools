@@ -36,6 +36,25 @@ async function setup() {
   return { ensure, status, request, manager, recover, change: subscribe.mock.calls[0][0] };
 }
 
+it.skipIf(process.platform !== "win32")("binds the cancel menu to the displayed authorization", async () => {
+  const { status, change, request } = await setup();
+  change({ ...status, state: "authorizing", authorizationId: "first" });
+  const menu = await ui.register.mock.calls[0][5]();
+  if (menu.kind !== "authorizing") throw new Error("Missing authorization menu");
+  change({ ...status, state: "authorizing", authorizationId: "next" });
+  await menu.cancel();
+  expect(request).toHaveBeenCalledWith("cancelAuthorization", "first");
+});
+
+it.skipIf(process.platform !== "win32")("explains how to upgrade a daemon without cancellation support", async () => {
+  const { status, change, request } = await setup();
+  change({ ...status, state: "authorizing" });
+  const menu = await ui.register.mock.calls[0][5]();
+  if (menu.kind !== "authorizing") throw new Error("Missing authorization menu");
+  await expect(menu.cancel()).rejects.toThrow("升级并重启");
+  expect(request).not.toHaveBeenCalledWith("cancelAuthorization", undefined);
+});
+
 it.skipIf(process.platform !== "win32")("disconnect stays offline, retry attaches and switching uses fresh state", async () => {
   const { ensure, request, manager, recover } = await setup();
   request.mockRejectedValueOnce(new Offline());

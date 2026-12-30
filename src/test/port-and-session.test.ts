@@ -647,12 +647,20 @@ describe("workspace port and OAuth-session isolation", () => {
     const profile = await verifiedProfile(store);
     const oldToken = serializePersistedToken({ accessToken: "old-access", expiresAt: Date.now() + 600_000, refreshToken: "old-refresh" });
     const secrets = memorySecrets({ [profile.profile.id]: oldToken });
-    const oauth = new OAuthClient(vi.fn<typeof fetch>(), secrets);
-    await oauth.restorePersistedSession(profile.profile, buildNetSuiteEndpoints("1234567-sb1"));
+    const oauth = new OAuthClient(async () => Response.json({
+      access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600
+    }), secrets);
+    const endpoints = buildNetSuiteEndpoints("1234567-sb1");
+    await oauth.restorePersistedSession(profile.profile, endpoints);
     const failure = new Error("health failed");
 
     await expect(oauth.preserveSessionOnFailure(profile.profile.id, async () => {
-      await secrets.set(profile.profile.id, serializePersistedToken({ accessToken: "new-access", expiresAt: Date.now() + 600_000, refreshToken: "new-refresh" }));
+      const redirect = "http://127.0.0.1:53123/oauth/callback";
+      const request = oauth.beginAuthorization({ ...profile.profile, clientId: "client-id" }, endpoints, redirect);
+      const state = new URL(request.authorizationUrl).searchParams.get("state");
+      await oauth.completeAuthorizationCallback(new URL(`${redirect}?state=${state}&code=test`));
+      await request.completion;
+      expect(parsePersistedToken(secrets.data.get(profile.profile.id) ?? "")?.accessToken).toBe("new-access");
       throw failure;
     })).rejects.toBe(failure);
 
